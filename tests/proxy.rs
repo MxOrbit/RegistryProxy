@@ -1,6 +1,13 @@
 mod common;
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     Router,
@@ -10,6 +17,8 @@ use axum::{
     routing::any,
 };
 use common::{Recorded, Recorder, TestProxy, spawn_mock, spawn_proxy, test_config};
+use futures_util::future::join_all;
+use reqwest::{Method, RequestBuilder};
 use serde_json::{Value, json};
 
 const HUB_HOST: &str = "registry-1.docker.io";
@@ -24,6 +33,12 @@ const MANIFEST: &str =
 const DIGEST: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 const DENIED_BODY: &str =
     r#"{"errors":[{"code":"DENIED","message":"upstream registry not allowed"}]}"#;
+const CLIENT_CREDENTIALS: [(&str, &str); 4] = [
+    ("authorization", "Bearer client-token"),
+    ("proxy-authorization", "Basic client-proxy-credentials"),
+    ("cookie", "session=client-session"),
+    ("x-amz-content-sha256", "client-sha"),
+];
 
 fn reply(status: u16, headers: &[(&str, &str)], body: impl Into<Body>) -> Response {
     let mut builder = Response::builder().status(status);
@@ -60,7 +75,7 @@ fn token_router(token: &str) -> Router {
     canned(
         200,
         &[("content-type", "application/json")],
-        json!({ "token": token }).to_string(),
+        json!({ "token": token, "expires_in": 3600 }).to_string(),
     )
 }
 
@@ -77,7 +92,7 @@ fn quay_registry() -> Router {
             "/token" => reply(
                 200,
                 &[("content-type", "application/json")],
-                r#"{"token":"quay-token"}"#,
+                r#"{"token":"quay-token","expires_in":3600}"#,
             ),
             "/v2/" if authorized => reply(200, &[], "{}"),
             "/v2/" => reply(401, &[("www-authenticate", QUAY_CHALLENGE)], ""),
@@ -194,6 +209,25 @@ fn header<'a>(response: &'a reqwest::Response, name: &str) -> Option<&'a str> {
         .and_then(|value| value.to_str().ok())
 }
 
+fn with_client_credentials(mut request: RequestBuilder) -> RequestBuilder {
+    for (name, value) in CLIENT_CREDENTIALS {
+        request = request.header(name, value);
+    }
+    request
+}
+
+fn assert_upstream_credentials(recorded: &Recorded, bearer: Option<&str>) {
+    assert_eq!(recorded.header("authorization"), bearer, "{recorded:?}");
+    assert_eq!(
+        recorded.headers.get_all("authorization").iter().count(),
+        usize::from(bearer.is_some()),
+        "{recorded:?}"
+    );
+    for (name, _) in &CLIENT_CREDENTIALS[1..] {
+        assert!(!recorded.headers.contains_key(*name), "{recorded:?}");
+    }
+}
+
 fn patterned_bytes(length: usize) -> Vec<u8> {
     (0..length)
         .map(|index| u8::try_from(index % 251).unwrap())
@@ -205,13 +239,8 @@ async fn hub_manifest_request_adds_library_prefix_and_bearer_token() {
     let hub = canned(200, &[("content-type", MANIFEST_TYPE)], MANIFEST);
     let world = World::hub_only(hub).await;
 
-    let response = world
-        .proxy
-        .get("/v2/nginx/manifests/latest")
-        .header("Authorization", "Bearer client-token")
+    let response = with_client_credentials(world.proxy.get("/v2/nginx/manifests/latest"))
         .header("Accept", MANIFEST_TYPE)
-        .header("X-Amz-Content-Sha256", "client-sha")
-        .header("Cookie", "session=1")
         .send()
         .await
         .unwrap();
@@ -228,7 +257,7 @@ async fn hub_manifest_request_adds_library_prefix_and_bearer_token() {
         query_values(&token_request, "service"),
         ["registry.docker.io"]
     );
-    assert_eq!(token_request.header("authorization"), None);
+    assert_upstream_credentials(&token_request, None);
     assert_eq!(token_request.header("host"), Some("auth.docker.io"));
 
     assert_eq!(world.hub.count(), 1);
@@ -238,10 +267,8 @@ async fn hub_manifest_request_adds_library_prefix_and_bearer_token() {
         upstream.path_and_query(),
         "/v2/library/nginx/manifests/latest"
     );
-    assert_eq!(upstream.header("authorization"), Some("Bearer hub-token"));
+    assert_upstream_credentials(&upstream, Some("Bearer hub-token"));
     assert_eq!(upstream.header("accept"), Some(MANIFEST_TYPE));
-    assert_eq!(upstream.header("x-amz-content-sha256"), Some("client-sha"));
-    assert_eq!(upstream.header("cookie"), None);
     assert_eq!(upstream.header("cache-control"), Some("max-age=0"));
     assert_eq!(upstream.header("host"), Some(HUB_HOST));
 }
@@ -305,22 +332,16 @@ async fn hub_library_prefix_only_applies_to_three_segment_paths() {
         (
             "/v2/nginx/blobs/sha256:abc",
             "/v2/library/nginx/blobs/sha256:abc",
-            "library/nginx",
         ),
-        (
-            "/v2/myorg/app/manifests/v1",
-            "/v2/myorg/app/manifests/v1",
-            "myorg/app",
-        ),
+        ("/v2/myorg/app/manifests/v1", "/v2/myorg/app/manifests/v1"),
         (
             "/v2/library/nginx/manifests/v1",
             "/v2/library/nginx/manifests/v1",
-            "library/nginx",
         ),
-        ("/v2/a/b/c/tags/list", "/v2/a/b/c/tags/list", "a/b/c"),
+        ("/v2/a/b/c/tags/list", "/v2/a/b/c/tags/list"),
     ];
 
-    for (requested, upstream_path, repo) in cases {
+    for (requested, upstream_path) in cases {
         let response = world.proxy.get(requested).send().await.unwrap();
         assert_eq!(response.status(), 200, "{requested}");
         assert_eq!(
@@ -328,10 +349,17 @@ async fn hub_library_prefix_only_applies_to_three_segment_paths() {
             upstream_path,
             "{requested}"
         );
+    }
+
+    let token_requests = world.auth.requests();
+    assert_eq!(token_requests.len(), 3);
+    for (request, repo) in token_requests
+        .iter()
+        .zip(["library/nginx", "myorg/app", "a/b/c"])
+    {
         assert_eq!(
-            query_values(&world.auth.last(), "scope"),
-            [format!("repository:{repo}:pull")],
-            "{requested}"
+            query_values(request, "scope"),
+            [format!("repository:{repo}:pull")]
         );
     }
 }
@@ -435,13 +463,324 @@ async fn hub_token_endpoint_unreachable_returns_bad_gateway() {
 }
 
 #[tokio::test]
+async fn concurrent_hub_pulls_share_one_token_exchange_per_repository() {
+    let auth = Router::new().fallback(any(|| async {
+        // Keep the exchange in flight while the concurrent pulls reach the proxy.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        reply(200, &[], r#"{"token":"hub-token","expires_in":3600}"#)
+    }));
+    let world = World::start(
+        &[],
+        Mocks {
+            hub: canned(200, &[], MANIFEST),
+            auth,
+            ..Mocks::default()
+        },
+    )
+    .await;
+
+    let pulls = (0..8).map(|tag| {
+        world
+            .proxy
+            .get(&format!("/v2/nginx/manifests/v{tag}"))
+            .timeout(Duration::from_secs(5))
+            .send()
+    });
+    for result in join_all(pulls).await {
+        assert_eq!(result.unwrap().status(), 200);
+    }
+    assert_eq!(world.auth.count(), 1);
+    assert_eq!(world.hub.count(), 8);
+
+    let same_repo = world
+        .proxy
+        .request(
+            Method::HEAD,
+            "/v2/library/nginx/manifests/latest?ns=docker.io",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_repo.status(), 200);
+    assert_eq!(world.auth.count(), 1);
+    for recorded in world.hub.requests() {
+        assert_upstream_credentials(&recorded, Some("Bearer hub-token"));
+    }
+
+    let other_repo = world
+        .proxy
+        .get("/v2/busybox/manifests/latest")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_repo.status(), 200);
+    let exchanges = world.auth.requests();
+    assert_eq!(exchanges.len(), 2);
+    assert_eq!(
+        query_values(&exchanges[0], "scope"),
+        ["repository:library/nginx:pull"]
+    );
+    assert_eq!(
+        query_values(&exchanges[1], "scope"),
+        ["repository:library/busybox:pull"]
+    );
+}
+
+#[tokio::test]
+async fn pull_tokens_are_cached_separately_for_upstreams_that_share_an_issuer() {
+    fn registry(token: &'static str) -> Router {
+        mock_router(move |req| match req.uri().path() {
+            "/v2/" => reply(
+                401,
+                &[(
+                    "www-authenticate",
+                    r#"Bearer realm="http://auth.docker.io/shared/token",service="shared-registry""#,
+                )],
+                "",
+            ),
+            _ if authorization(req) == Some(token) => reply(200, &[], MANIFEST),
+            _ => reply(400, &[], "unexpected pull token"),
+        })
+    }
+
+    let exchanges = AtomicUsize::new(0);
+    let auth = mock_router(move |_| {
+        let request = exchanges.fetch_add(1, Ordering::Relaxed);
+        reply(
+            200,
+            &[],
+            json!({"token": format!("token-{request}"), "expires_in": 3600}).to_string(),
+        )
+    });
+    let world = World::start(
+        &[("UPSTREAM", "cdn.test")],
+        Mocks {
+            auth,
+            cdn: registry("Bearer token-0"),
+            quay: registry("Bearer token-1"),
+            ..Mocks::default()
+        },
+    )
+    .await;
+
+    for ns in ["cdn.test", "quay.io", "cdn.test", "quay.io"] {
+        let target = format!("/v2/org/app/manifests/latest?ns={ns}");
+        let response = world.proxy.get(&target).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{target}");
+    }
+    assert_eq!(world.auth.count(), 2);
+    for exchange in world.auth.requests() {
+        assert_eq!(exchange.uri.path(), "/shared/token");
+        assert_eq!(query_values(&exchange, "service"), ["shared-registry"]);
+        assert_eq!(
+            query_values(&exchange, "scope"),
+            ["repository:org/app:pull"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn concurrent_pull_token_exchanges_distinguish_issuer_and_service() {
+    let anonymous_pulls = Arc::new(tokio::sync::Barrier::new(3));
+    let quay = Router::new().fallback(move |req: Request| {
+        let anonymous_pulls = anonymous_pulls.clone();
+        async move {
+            let (challenge, token) = match req.uri().path() {
+                "/v2/" => return reply(200, &[], "{}"),
+                "/v2/org/app/manifests/first" => (
+                    r#"Bearer realm="http://auth.docker.io/first/token",service="one""#,
+                    "Bearer first-token",
+                ),
+                "/v2/org/app/manifests/other-service" => (
+                    r#"Bearer realm="http://auth.docker.io/first/token",service="two""#,
+                    "Bearer other-service-token",
+                ),
+                "/v2/org/app/manifests/other-issuer" => (
+                    r#"Bearer realm="http://auth.docker.io/second/token",service="one""#,
+                    "Bearer other-issuer-token",
+                ),
+                _ => return reply(404, &[], ""),
+            };
+            match authorization(&req) {
+                None => {
+                    // Let all three pulls encounter a challenge before any token is issued.
+                    anonymous_pulls.wait().await;
+                    reply(401, &[("www-authenticate", challenge)], "")
+                }
+                Some(bearer) if bearer == token => reply(200, &[], MANIFEST),
+                Some(_) => reply(400, &[], "unexpected pull token"),
+            }
+        }
+    });
+    let auth = mock_router(|req| {
+        let service = form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes())
+            .find(|(key, _)| key == "service")
+            .map(|(_, value)| value);
+        let token = match (req.uri().path(), service.as_deref()) {
+            ("/first/token", Some("one")) => "first-token",
+            ("/first/token", Some("two")) => "other-service-token",
+            ("/second/token", Some("one")) => "other-issuer-token",
+            _ => return reply(400, &[], "unexpected token exchange"),
+        };
+        reply(
+            200,
+            &[],
+            json!({"token": token, "expires_in": 3600}).to_string(),
+        )
+    });
+    let world = World::start(
+        &[],
+        Mocks {
+            quay,
+            auth,
+            ..Mocks::default()
+        },
+    )
+    .await;
+
+    let pulls = ["first", "other-service", "other-issuer"].map(|tag| {
+        world
+            .proxy
+            .get(&format!("/v2/org/app/manifests/{tag}?ns=quay.io"))
+            .timeout(Duration::from_secs(5))
+            .send()
+    });
+    for response in join_all(pulls).await {
+        assert_eq!(response.unwrap().status(), 200);
+    }
+    assert_eq!(world.auth.count(), 3);
+    for exchange in world.auth.requests() {
+        assert_eq!(
+            query_values(&exchange, "scope"),
+            ["repository:org/app:pull"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn expired_token_is_replaced_before_the_next_pull() {
+    const TOKEN_LIFETIME: Duration = Duration::from_secs(2);
+    let exchanges = AtomicUsize::new(0);
+    let auth = mock_router(move |_| {
+        let request = exchanges.fetch_add(1, Ordering::Relaxed);
+        reply(
+            200,
+            &[],
+            json!({"token": format!("token-{request}"), "expires_in": TOKEN_LIFETIME.as_secs()})
+                .to_string(),
+        )
+    });
+    let world = World::start(
+        &[],
+        Mocks {
+            hub: canned(200, &[], MANIFEST),
+            auth,
+            ..Mocks::default()
+        },
+    )
+    .await;
+    let target = "/v2/nginx/manifests/latest";
+
+    for _ in 0..2 {
+        let response = world.proxy.get(target).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_upstream_credentials(&world.hub.last(), Some("Bearer token-0"));
+    }
+    assert_eq!(world.auth.count(), 1);
+
+    tokio::time::sleep(TOKEN_LIFETIME).await;
+
+    let fresh = world.proxy.get(target).send().await.unwrap();
+    assert_eq!(fresh.status(), 200);
+    assert_eq!(world.auth.count(), 2);
+    assert_eq!(world.hub.count(), 3);
+    assert_upstream_credentials(&world.hub.last(), Some("Bearer token-1"));
+}
+
+#[tokio::test]
+async fn hub_401_replaces_the_cached_token_and_retries_the_pull_once() {
+    let exchanges = AtomicUsize::new(0);
+    let auth = mock_router(move |_| {
+        let token = if exchanges.fetch_add(1, Ordering::Relaxed) == 0 {
+            "old-token"
+        } else {
+            "fresh-token"
+        };
+        reply(
+            200,
+            &[],
+            json!({"token": token, "expires_in": 3600}).to_string(),
+        )
+    });
+    let hub = mock_router(|req| match (req.uri().path(), authorization(req)) {
+        ("/v2/library/nginx/manifests/first", Some("Bearer old-token"))
+        | ("/v2/library/nginx/manifests/next", Some("Bearer fresh-token")) => {
+            reply(200, &[], MANIFEST)
+        }
+        _ => reply(401, &[("www-authenticate", HUB_CHALLENGE)], ""),
+    });
+    let world = World::start(
+        &[],
+        Mocks {
+            hub,
+            auth,
+            ..Mocks::default()
+        },
+    )
+    .await;
+
+    let warm = world
+        .proxy
+        .get("/v2/nginx/manifests/first")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(warm.status(), 200);
+    assert_eq!(world.auth.count(), 1);
+    let next = "/v2/nginx/manifests/next";
+
+    let retried = world
+        .proxy
+        .get(next)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retried.status(), 200);
+    assert!(!retried.headers().contains_key("www-authenticate"));
+    assert_eq!(retried.text().await.unwrap(), MANIFEST);
+    assert_eq!(world.auth.count(), 2);
+    assert_eq!(world.hub.count(), 3);
+
+    let reused = world.proxy.get(next).send().await.unwrap();
+    assert_eq!(reused.status(), 200);
+    assert_eq!(world.auth.count(), 2);
+    let pulls = world.hub.requests();
+    assert_eq!(pulls.len(), 4);
+    for (recorded, bearer) in pulls.iter().zip([
+        "Bearer old-token",
+        "Bearer old-token",
+        "Bearer fresh-token",
+        "Bearer fresh-token",
+    ]) {
+        assert_upstream_credentials(recorded, Some(bearer));
+    }
+    for exchange in world.auth.requests() {
+        assert_eq!(
+            query_values(&exchange, "scope"),
+            ["repository:library/nginx:pull"]
+        );
+    }
+}
+
+#[tokio::test]
 async fn hub_blob_absolute_redirect_is_followed_without_authorization() {
+    const SIGNED_PATH: &str =
+        "/storage/blob?X-Amz-Signature=abc&X-Amz-Credential=id%2fdate&opaque=a%2Bb&opaque=c";
+    let location = format!("http://cdn.test{SIGNED_PATH}");
     let hub = canned(
         307,
-        &[
-            ("location", "http://cdn.test/storage/blob?sig=abc"),
-            ("docker-content-digest", DIGEST),
-        ],
+        &[("location", &location), ("docker-content-digest", DIGEST)],
         "",
     );
     let blob = patterned_bytes(1000);
@@ -464,13 +803,11 @@ async fn hub_blob_absolute_redirect_is_followed_without_authorization() {
     )
     .await;
 
-    let response = world
-        .proxy
-        .get("/v2/nginx/blobs/sha256:abc")
-        .header("X-Amz-Content-Sha256", "client-sha")
-        .send()
-        .await
-        .unwrap();
+    let response =
+        with_client_credentials(world.proxy.get("/v2/nginx/blobs/sha256:abc?ns=docker.io"))
+            .send()
+            .await
+            .unwrap();
 
     assert_eq!(response.status(), 200);
     assert_eq!(header(&response, "location"), None);
@@ -485,16 +822,17 @@ async fn hub_blob_absolute_redirect_is_followed_without_authorization() {
     assert_eq!(response.bytes().await.unwrap().as_ref(), blob.as_slice());
 
     assert_eq!(world.hub.count(), 1);
+    let upstream = world.hub.last();
     assert_eq!(
-        world.hub.last().header("authorization"),
-        Some("Bearer hub-token")
+        upstream.path_and_query(),
+        "/v2/library/nginx/blobs/sha256:abc"
     );
+    assert_upstream_credentials(&upstream, Some("Bearer hub-token"));
     assert_eq!(world.cdn.count(), 1);
     let cdn_request = world.cdn.last();
     assert_eq!(cdn_request.method, reqwest::Method::GET);
-    assert_eq!(cdn_request.path_and_query(), "/storage/blob?sig=abc");
-    assert_eq!(cdn_request.header("authorization"), None);
-    assert_eq!(cdn_request.header("x-amz-content-sha256"), None);
+    assert_eq!(cdn_request.path_and_query(), SIGNED_PATH);
+    assert_upstream_credentials(&cdn_request, None);
     assert_eq!(cdn_request.header("host"), Some("cdn.test"));
     assert_eq!(cdn_request.header("user-agent"), Some("Docker-Client"));
 }
@@ -628,143 +966,49 @@ async fn redirect_on_other_paths_does_not_leak_client_authorization() {
     )
     .await;
 
-    let response = world
-        .proxy
-        .get("/v2/_catalog")
-        .header("Authorization", "Bearer client-token")
+    let response = with_client_credentials(world.proxy.get("/v2/_catalog"))
         .send()
         .await
         .unwrap();
 
     assert_eq!(response.status(), 200);
     assert_eq!(response.text().await.unwrap(), "from-cdn");
-    assert_eq!(
-        world.hub.last().header("authorization"),
-        Some("Bearer client-token")
-    );
-    assert_eq!(world.cdn.last().header("authorization"), None);
+    assert_upstream_credentials(&world.hub.last(), None);
+    assert_upstream_credentials(&world.cdn.last(), None);
     assert_eq!(world.auth.count(), 0);
 }
 
 #[tokio::test]
-async fn hub_token_request_scope_gets_library_prefix() {
-    let auth = canned(
-        200,
-        &[("content-type", "application/json")],
-        r#"{"token":"abc"}"#,
-    );
+async fn client_token_endpoints_return_not_found_without_contacting_upstreams() {
     let world = World::start(
         &[],
         Mocks {
-            auth,
+            hub: token_router("hub-token"),
+            auth: token_router("auth-token"),
+            quay: token_router("quay-token"),
             ..Mocks::default()
         },
     )
     .await;
 
-    let response = world
-        .proxy
-        .get("/token?scope=repository%3Abusybox%3Apull&service=registry.docker.io")
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), 200);
-    assert_eq!(response.text().await.unwrap(), r#"{"token":"abc"}"#);
-    assert_eq!(world.hub.count(), 0);
-    assert_eq!(world.auth.count(), 1);
-    assert_eq!(
-        world.auth.last().path_and_query(),
-        "/token?scope=repository%3Alibrary%2Fbusybox%3Apull&service=registry.docker.io"
-    );
-    assert_eq!(world.auth.last().header("host"), Some("auth.docker.io"));
-}
-
-#[tokio::test]
-async fn hub_token_request_scope_is_left_alone_when_it_should_not_be_rewritten() {
-    let world = World::start(
-        &[],
-        Mocks {
-            auth: canned(200, &[], "{}"),
-            ..Mocks::default()
-        },
-    )
-    .await;
-    let queries = [
-        "scope=repository%3Alibrary%2Fbusybox%3Apull&service=registry.docker.io",
-        "scope=repository%3Amyorg%2fapp%3Apull&service=registry.docker.io",
-        "service=registry.docker.io",
-        "scope=repository%3Abusybox",
-    ];
-
-    for query in queries {
-        world
-            .proxy
-            .get(&format!("/token?{query}"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            world.auth.last().path_and_query(),
-            format!("/token?{query}")
-        );
+    for target in [
+        "/token",
+        "/v2/token",
+        "/service/token",
+        "/token?service=registry.docker.io&scope=repository%3Abusybox%3Apull",
+        "/v2/token?ns=quay.io&service=quay.io",
+        "/service/token?ns=quay.io",
+    ] {
+        let response = world.proxy.get(target).send().await.unwrap();
+        assert_eq!(response.status(), 404, "{target}");
     }
+    assert_eq!(world.upstream_request_count(), 0);
 }
 
 #[tokio::test]
-async fn hub_token_request_rewrites_only_the_first_scope_and_keeps_repeated_keys() {
-    let world = World::start(
-        &[],
-        Mocks {
-            auth: canned(200, &[], "{}"),
-            ..Mocks::default()
-        },
-    )
-    .await;
-
-    world
-        .proxy
-        .get("/token?scope=repository%3Aa%3Apull&scope=repository%3Ab%3Apull&service=registry.docker.io")
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(
-        world.auth.last().path_and_query(),
-        "/token?scope=repository%3Alibrary%2Fa%3Apull&scope=repository%3Ab%3Apull&service=registry.docker.io"
-    );
-}
-
-#[tokio::test]
-async fn v2_token_path_also_goes_to_auth_url() {
-    let world = World::start(
-        &[],
-        Mocks {
-            auth: canned(200, &[], "{}"),
-            ..Mocks::default()
-        },
-    )
-    .await;
-
-    let response = world
-        .proxy
-        .get("/v2/token?service=registry.docker.io")
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), 200);
-    assert_eq!(
-        world.auth.last().path_and_query(),
-        "/v2/token?service=registry.docker.io"
-    );
-    assert_eq!(world.hub.count(), 0);
-}
-
-#[tokio::test]
-async fn hub_token_request_uses_host_of_configured_auth_url() {
-    let (hub_addr, hub) = spawn_mock(canned(200, &[], "{}")).await;
-    let (auth_addr, auth) = spawn_mock(canned(200, &[], r#"{"token":"x"}"#)).await;
+async fn hub_internal_token_request_uses_configured_auth_url() {
+    let (hub_addr, hub) = spawn_mock(canned(200, &[], MANIFEST)).await;
+    let (auth_addr, auth) = spawn_mock(token_router("custom-token")).await;
     let proxy = spawn_proxy(
         test_config(&[("AUTH_URL", "http://auth.example.test")]),
         &[(HUB_HOST, hub_addr), ("auth.example.test", auth_addr)],
@@ -772,167 +1016,82 @@ async fn hub_token_request_uses_host_of_configured_auth_url() {
     .await;
 
     let response = proxy
-        .get("/token?service=registry.docker.io")
+        .get("/v2/busybox/manifests/latest")
         .send()
         .await
         .unwrap();
 
     assert_eq!(response.status(), 200);
     assert_eq!(auth.count(), 1);
-    assert_eq!(auth.last().header("host"), Some("auth.example.test"));
-    assert_eq!(hub.count(), 0);
+    let token_request = auth.last();
+    assert_eq!(token_request.uri.path(), "/token");
+    assert_eq!(token_request.header("host"), Some("auth.example.test"));
+    assert_eq!(
+        query_values(&token_request, "scope"),
+        ["repository:library/busybox:pull"]
+    );
+    assert_upstream_credentials(&hub.last(), Some("Bearer custom-token"));
 }
 
 #[tokio::test]
-async fn repository_named_tokenizer_is_not_a_token_request() {
+async fn token_in_repository_or_manifest_tag_is_valid() {
     let world = World::hub_only(canned(200, &[], MANIFEST)).await;
+    for (path, repository, tag) in [
+        ("/v2/tokenizer/manifests/latest", "tokenizer", "latest"),
+        ("/v2/nginx/manifests/token", "nginx", "token"),
+    ] {
+        let response = world.proxy.get(path).send().await.unwrap();
 
-    let response = world
-        .proxy
-        .get("/v2/tokenizer/manifests/latest")
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), 200);
-    assert_eq!(
-        world.hub.last().path_and_query(),
-        "/v2/library/tokenizer/manifests/latest"
-    );
-    assert_eq!(
-        world.hub.last().header("authorization"),
-        Some("Bearer hub-token")
-    );
-    assert_eq!(
-        query_values(&world.auth.last(), "scope"),
-        ["repository:library/tokenizer:pull"]
-    );
-}
-
-#[tokio::test]
-async fn non_hub_token_request_goes_to_upstream_host_unchanged() {
-    let quay = canned(200, &[], r#"{"token":"quay"}"#);
-    let world = World::start(
-        &[],
-        Mocks {
-            quay,
-            ..Mocks::default()
-        },
-    )
-    .await;
-    let target = "/token?scope=repository%3Aorg%2Fapp%3Apull&scope=repository%3Aother%3Apull&service=quay.io&ns=quay.io";
-
-    let response = world.proxy.get(target).send().await.unwrap();
-
-    assert_eq!(response.status(), 200);
-    assert_eq!(response.text().await.unwrap(), r#"{"token":"quay"}"#);
-    assert_eq!(world.quay.count(), 1);
-    assert_eq!(world.quay.last().path_and_query(), target);
-    assert_eq!(world.quay.last().header("host"), Some("quay.io"));
-    assert_eq!(world.auth.count(), 0);
-    assert_eq!(world.hub.count(), 0);
-}
-
-#[tokio::test]
-async fn hub_ping_rewrites_www_authenticate_realm_to_proxy_url() {
-    let hub = canned(401, &[("www-authenticate", HUB_CHALLENGE)], "");
-    let world = World::start(
-        &[],
-        Mocks {
-            hub,
-            ..Mocks::default()
-        },
-    )
-    .await;
-
-    let response = world
-        .proxy
-        .get("/v2/")
-        .header("Authorization", "Bearer client-token")
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), 401);
-    let expected = format!(
-        r#"Bearer realm="{}/token",service="registry.docker.io""#,
-        world.proxy.url
-    );
-    assert_eq!(
-        header(&response, "www-authenticate"),
-        Some(expected.as_str())
-    );
-    assert_eq!(world.hub.count(), 1);
-    assert_eq!(world.hub.last().path_and_query(), "/v2/");
-    assert_eq!(
-        world.hub.last().header("authorization"),
-        Some("Bearer client-token")
-    );
-    assert_eq!(world.auth.count(), 0);
-}
-
-#[tokio::test]
-async fn forwarded_proto_selects_scheme_of_rewritten_realm() {
-    let hub = canned(401, &[("www-authenticate", HUB_CHALLENGE)], "");
-    let world = World::start(
-        &[],
-        Mocks {
-            hub,
-            ..Mocks::default()
-        },
-    )
-    .await;
-    let authority = world.proxy.addr;
-    let cases = [
-        (Some("https"), "https"),
-        (Some("HTTPS"), "https"),
-        (Some("https, http"), "https"),
-        (Some("http"), "http"),
-        (Some("ftp"), "http"),
-        (None, "http"),
-    ];
-
-    for (forwarded, scheme) in cases {
-        let mut request = world.proxy.get("/v2/");
-        if let Some(value) = forwarded {
-            request = request.header("X-Forwarded-Proto", value);
-        }
-        let response = request.send().await.unwrap();
-        let expected =
-            format!(r#"Bearer realm="{scheme}://{authority}/token",service="registry.docker.io""#);
+        assert_eq!(response.status(), 200, "{path}");
+        assert_eq!(response.text().await.unwrap(), MANIFEST);
         assert_eq!(
-            header(&response, "www-authenticate"),
-            Some(expected.as_str()),
-            "{forwarded:?}"
+            world.hub.last().path_and_query(),
+            format!("/v2/library/{repository}/manifests/{tag}")
+        );
+        assert_upstream_credentials(&world.hub.last(), Some("Bearer hub-token"));
+        assert_eq!(
+            query_values(&world.auth.last(), "scope"),
+            [format!("repository:library/{repository}:pull")]
         );
     }
 }
 
 #[tokio::test]
-async fn rewritten_realm_uses_the_client_host_header() {
-    let hub = canned(401, &[("www-authenticate", HUB_CHALLENGE)], "");
+async fn get_and_head_pings_are_answered_locally() {
     let world = World::start(
-        &[],
+        &[("MODE", "route")],
         Mocks {
-            hub,
+            hub: canned(401, &[("www-authenticate", HUB_CHALLENGE)], ""),
+            quay: quay_registry(),
             ..Mocks::default()
         },
     )
     .await;
 
-    let response = world
-        .proxy
-        .get("/v2/")
-        .header("Host", "mirror.example.com")
-        .header("X-Forwarded-Proto", "https")
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(
-        header(&response, "www-authenticate"),
-        Some(r#"Bearer realm="https://mirror.example.com/token",service="registry.docker.io""#)
-    );
+    for method in [Method::GET, Method::HEAD] {
+        for target in [
+            "/v2/",
+            "/v2",
+            "/v2/?ns=quay.io",
+            "/v2?hubhost=quay.example.com",
+        ] {
+            let response = with_client_credentials(world.proxy.request(method.clone(), target))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{method} {target}");
+            assert_eq!(
+                header(&response, "docker-distribution-api-version"),
+                Some("registry/2.0"),
+                "{method} {target}"
+            );
+            assert!(!response.headers().contains_key("www-authenticate"));
+            if method == Method::HEAD {
+                assert!(response.bytes().await.unwrap().is_empty());
+            }
+        }
+    }
+    assert_eq!(world.upstream_request_count(), 0);
 }
 
 #[tokio::test]
@@ -946,11 +1105,8 @@ async fn route_mode_host_prefix_authenticates_against_challenge_realm() {
     )
     .await;
 
-    let response = world
-        .proxy
-        .get("/v2/org/app/manifests/latest")
+    let response = with_client_credentials(world.proxy.get("/v2/org/app/manifests/latest"))
         .header("Host", "quay.example.com")
-        .header("Authorization", "Bearer client-token")
         .send()
         .await
         .unwrap();
@@ -964,7 +1120,7 @@ async fn route_mode_host_prefix_authenticates_against_challenge_realm() {
         ["/v2/", "/token", "/v2/org/app/manifests/latest"]
     );
     let requests = world.quay.requests();
-    assert_eq!(requests[0].header("authorization"), None);
+    assert_upstream_credentials(&requests[0], None);
     assert_eq!(query_values(&requests[1], "service"), ["quay.io"]);
     assert_eq!(
         query_values(&requests[1], "scope"),
@@ -979,11 +1135,8 @@ async fn route_mode_host_prefix_authenticates_against_challenge_realm() {
         "scope should be form-encoded: {:?}",
         requests[1].uri.query()
     );
-    assert_eq!(requests[1].header("authorization"), None);
-    assert_eq!(
-        requests[2].header("authorization"),
-        Some("Bearer quay-token")
-    );
+    assert_upstream_credentials(&requests[1], None);
+    assert_upstream_credentials(&requests[2], Some("Bearer quay-token"));
     assert_eq!(world.hub.count(), 0);
 }
 
@@ -1009,10 +1162,8 @@ async fn ns_query_selects_non_hub_upstream_without_library_prefix() {
     let requests = world.quay.requests();
     assert_eq!(requests.len(), 3);
     assert_eq!(query_values(&requests[1], "scope"), ["repository:app:pull"]);
-    assert_eq!(
-        requests[2].path_and_query(),
-        "/v2/app/manifests/latest?ns=quay.io"
-    );
+    assert_eq!(requests[0].path_and_query(), "/v2/");
+    assert_eq!(requests[2].path_and_query(), "/v2/app/manifests/latest");
     assert_eq!(
         requests[2].header("authorization"),
         Some("Bearer quay-token")
@@ -1048,39 +1199,81 @@ async fn non_hub_without_challenge_requests_content_without_authorization() {
 }
 
 #[tokio::test]
-async fn non_hub_ping_challenge_is_answered_with_token_and_retried() {
+async fn non_hub_uses_content_challenge_when_internal_probe_has_no_challenge() {
+    let quay = mock_router(|req| match req.uri().path() {
+        "/v2/" => reply(200, &[], "{}"),
+        "/service/token" => reply(200, &[], r#"{"token":"quay-token","expires_in":3600}"#),
+        _ if authorization(req) == Some("Bearer quay-token") => reply(200, &[], MANIFEST),
+        _ => reply(
+            401,
+            &[(
+                "www-authenticate",
+                r#"Bearer realm="http://quay.io/service/token",service="quay-pull",scope="repository:org/app:pull""#,
+            )],
+            "",
+        ),
+    });
     let world = World::start(
         &[],
         Mocks {
-            quay: quay_registry(),
+            quay,
             ..Mocks::default()
         },
     )
     .await;
+    let target = "/v2/org/app/manifests/latest?ns=quay.io";
 
-    let response = world.proxy.get("/v2/?ns=quay.io").send().await.unwrap();
+    let response = with_client_credentials(world.proxy.get(target))
+        .send()
+        .await
+        .unwrap();
 
     assert_eq!(response.status(), 200);
-    assert_eq!(header(&response, "www-authenticate"), None);
-    assert_eq!(response.text().await.unwrap(), "{}");
-    assert_eq!(paths(&world.quay), ["/v2/", "/token", "/v2/"]);
+    assert_eq!(response.text().await.unwrap(), MANIFEST);
+    assert_eq!(
+        paths(&world.quay),
+        [
+            "/v2/",
+            "/v2/org/app/manifests/latest",
+            "/service/token",
+            "/v2/org/app/manifests/latest"
+        ]
+    );
     let requests = world.quay.requests();
-    assert_eq!(requests[0].path_and_query(), "/v2/?ns=quay.io");
-    assert_eq!(requests[0].header("authorization"), None);
-    assert_eq!(query_values(&requests[1], "service"), ["quay.io"]);
-    assert_eq!(query_values(&requests[1], "scope"), ["registry:catalog:*"]);
-    assert_eq!(requests[2].path_and_query(), "/v2/?ns=quay.io");
+    for recorded in &requests[..3] {
+        assert_upstream_credentials(recorded, None);
+    }
+    assert_eq!(query_values(&requests[2], "service"), ["quay-pull"]);
     assert_eq!(
-        requests[2].header("authorization"),
-        Some("Bearer quay-token")
+        query_values(&requests[2], "scope"),
+        ["repository:org/app:pull"]
+    );
+    assert_upstream_credentials(&requests[3], Some("Bearer quay-token"));
+
+    let cached = world.proxy.get(target).send().await.unwrap();
+    assert_eq!(cached.status(), 200);
+    assert_upstream_credentials(&world.quay.last(), Some("Bearer quay-token"));
+    assert_eq!(
+        paths(&world.quay)
+            .iter()
+            .filter(|path| *path == "/service/token")
+            .count(),
+        1
     );
 }
 
 #[tokio::test]
-async fn non_hub_retry_that_is_still_unauthorized_rewrites_upstream_realm() {
+async fn upstream_401_after_one_token_retry_becomes_generic_denial() {
     let quay = mock_router(|req| match req.uri().path() {
-        "/token" => reply(200, &[], r#"{"token":"quay-token"}"#),
-        _ => reply(401, &[("www-authenticate", QUAY_CHALLENGE)], ""),
+        "/token" => reply(200, &[], r#"{"token":"quay-token","expires_in":3600}"#),
+        _ => reply(
+            401,
+            &[
+                ("www-authenticate", QUAY_CHALLENGE),
+                ("www-authenticate", r#"Basic realm="upstream-private""#),
+            ],
+            "upstream-only message",
+        ),
     });
     let world = World::start(
         &[],
@@ -1091,25 +1284,47 @@ async fn non_hub_retry_that_is_still_unauthorized_rewrites_upstream_realm() {
     )
     .await;
 
-    let response = world.proxy.get("/v2/?ns=quay.io").send().await.unwrap();
+    let response = world
+        .proxy
+        .get("/v2/org/app/manifests/latest?ns=quay.io")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .unwrap();
 
-    assert_eq!(response.status(), 401);
-    let expected = format!(
-        r#"Bearer realm="{}/token",service="quay.io",scope="registry:catalog:*""#,
-        world.proxy.url
+    assert_eq!(response.status(), 403);
+    assert!(!response.headers().contains_key("www-authenticate"));
+    let body = response.text().await.unwrap();
+    assert!(!body.contains("upstream-only message"), "{body}");
+    assert!(!body.contains("quay.io"), "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["errors"][0]["code"], "DENIED");
+    let paths = paths(&world.quay);
+    assert_eq!(
+        paths.iter().filter(|path| *path == "/token").count(),
+        2,
+        "{paths:?}"
     );
     assert_eq!(
-        header(&response, "www-authenticate"),
-        Some(expected.as_str())
+        paths
+            .iter()
+            .filter(|path| *path == "/v2/org/app/manifests/latest")
+            .count(),
+        2,
+        "{paths:?}"
     );
-    assert_eq!(paths(&world.quay), ["/v2/", "/token", "/v2/"]);
 }
 
 #[tokio::test]
-async fn non_hub_ping_without_obtainable_token_returns_first_response() {
+async fn upstream_401_without_obtainable_token_becomes_generic_denial() {
     let quay = mock_router(|req| match req.uri().path() {
-        "/token" => reply(500, &[], "boom"),
-        _ => reply(401, &[("www-authenticate", QUAY_CHALLENGE)], "denied"),
+        "/v2/" => reply(200, &[], "{}"),
+        "/token" => reply(500, &[], "token service error"),
+        _ => reply(
+            401,
+            &[("www-authenticate", QUAY_CHALLENGE)],
+            "upstream-only message",
+        ),
     });
     let world = World::start(
         &[],
@@ -1120,12 +1335,23 @@ async fn non_hub_ping_without_obtainable_token_returns_first_response() {
     )
     .await;
 
-    let response = world.proxy.get("/v2/?ns=quay.io").send().await.unwrap();
+    let response = world
+        .proxy
+        .get("/v2/org/app/manifests/latest?ns=quay.io")
+        .send()
+        .await
+        .unwrap();
 
-    assert_eq!(response.status(), 401);
-    assert_eq!(header(&response, "www-authenticate"), Some(QUAY_CHALLENGE));
-    assert_eq!(response.text().await.unwrap(), "denied");
-    assert_eq!(paths(&world.quay), ["/v2/", "/token"]);
+    assert_eq!(response.status(), 403);
+    assert!(!response.headers().contains_key("www-authenticate"));
+    let body = response.text().await.unwrap();
+    assert!(!body.contains("upstream-only message"), "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["errors"][0]["code"], "DENIED");
+    assert_eq!(
+        paths(&world.quay),
+        ["/v2/", "/v2/org/app/manifests/latest", "/token"]
+    );
 }
 
 #[tokio::test]
@@ -1134,7 +1360,7 @@ async fn unknown_ns_is_denied_without_contacting_any_upstream() {
     let targets = [
         "/v2/nginx/manifests/latest?ns=evil.example.com",
         "/v2/?ns=evil.example.com",
-        "/token?service=x&ns=evil.example.com",
+        "/v2?ns=evil.example.com",
         "/v2/_catalog?ns=127.0.0.1%3A9",
     ];
 
@@ -1175,7 +1401,7 @@ async fn ns_docker_io_routes_to_hub_even_when_upstream_is_another_registry() {
     assert_eq!(response.status(), 200);
     assert_eq!(
         world.hub.last().path_and_query(),
-        "/v2/library/nginx/manifests/latest?ns=docker.io"
+        "/v2/library/nginx/manifests/latest"
     );
     assert_eq!(
         world.hub.last().header("authorization"),
@@ -1203,36 +1429,132 @@ async fn single_mode_uses_configured_upstream() {
 }
 
 #[tokio::test]
-async fn query_string_is_forwarded_verbatim_including_repeated_keys() {
-    let world = World::hub_only(canned(200, &[], "ok")).await;
-    let targets = [
-        "/v2/_catalog?n=1&n=2&last=a%2Fb&flag&x=%7e&ns=docker.io",
-        "/v2/nginx/manifests/latest?a=1&a=2&b=%20c",
-        "/v2/nginx/tags/list?n=10&last=1.0",
-    ];
-
-    for target in targets {
-        world.proxy.get(target).send().await.unwrap();
-        let expected = target.replacen("/v2/nginx/", "/v2/library/nginx/", 1);
-        assert_eq!(world.hub.last().path_and_query(), expected);
-    }
-}
-
-#[tokio::test]
-async fn non_hub_token_request_keeps_repeated_scope_parameters() {
+async fn only_supported_query_pairs_reach_the_selected_upstream() {
     let world = World::start(
-        &[],
+        &[("MODE", "route")],
         Mocks {
-            quay: canned(200, &[], "{}"),
+            quay: canned(200, &[], "ok"),
             ..Mocks::default()
         },
     )
     .await;
-    let target = "/token?scope=repository%3Aa%3Apull&scope=repository%3Ab%3Apull&ns=quay.io";
+    let cases = [
+        (
+            "/v2/_catalog?hubhost=quay.example.com&n=10&n=20&last=org%2fapp",
+            "/v2/_catalog?n=10&n=20&last=org%2fapp",
+        ),
+        (
+            "/v2/org/app/tags/list?ns=quay.io&hubhost=docker.example.com&n=5&last=v1.0",
+            "/v2/org/app/tags/list?n=5&last=v1.0",
+        ),
+        (
+            "/v2/org/app/referrers/sha256:abc?artifactType=application%2Fvnd.example.sbom%2Bjson&ns=quay.io",
+            "/v2/org/app/referrers/sha256:abc?artifactType=application%2Fvnd.example.sbom%2Bjson",
+        ),
+    ];
 
-    world.proxy.get(target).send().await.unwrap();
+    for (target, expected) in cases {
+        let response = world.proxy.get(target).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{target}");
+        assert_eq!(world.quay.last().path_and_query(), expected, "{target}");
+    }
+    assert_eq!(world.hub.count(), 0);
+    assert_eq!(world.auth.count(), 0);
+}
 
-    assert_eq!(world.quay.last().path_and_query(), target);
+#[tokio::test]
+async fn unsupported_or_malformed_queries_are_rejected_locally() {
+    let world = World::hub_only(canned(200, &[], "ok")).await;
+    for target in [
+        "/v2/?n=10",
+        "/v2?ns=%GG",
+        "/v2/nginx/manifests/latest?last=v1",
+        "/v2/nginx/blobs/sha256:abc?signature=client-value",
+        "/v2/nginx/tags/list?artifactType=application%2Fjson",
+        "/v2/nginx/referrers/sha256:abc?n=10",
+        "/v2/_catalog?n=1&unknown=value",
+        "/v2/_catalog?n=1;last=org/app",
+    ] {
+        let response = world.proxy.get(target).send().await.unwrap();
+        assert_eq!(response.status(), 400, "{target}");
+    }
+    assert_eq!(world.upstream_request_count(), 0);
+}
+
+#[tokio::test]
+async fn pagination_links_keep_the_selected_upstream_on_the_proxy() {
+    let quay = mock_router(|req| match (req.uri().path(), req.uri().query()) {
+        ("/v2/", _) => reply(200, &[], "{}"),
+        (_, Some(query)) if query.contains("last=") => reply(200, &[], "second page"),
+        ("/v2/org/app/tags/list", _) => reply(
+            200,
+            &[(
+                "link",
+                r#"<http://quay.io/v2/org/app/tags/list?n=1&last=v1>; rel="next""#,
+            )],
+            "first page",
+        ),
+        ("/v2/_catalog", _) => reply(
+            200,
+            &[(
+                "link",
+                r#"</v2/_catalog?n=1&last=org%2Fapp&ns=docker.io>; rel="next""#,
+            )],
+            "first page",
+        ),
+        _ => reply(404, &[], ""),
+    });
+    let world = World::start(
+        &[("MODE", "route")],
+        Mocks {
+            quay,
+            ..Mocks::default()
+        },
+    )
+    .await;
+
+    for (path, routing, last) in [
+        ("/v2/org/app/tags/list", "ns=quay.io", "v1"),
+        ("/v2/_catalog", "hubhost=quay.example.com", "org/app"),
+    ] {
+        let response = world
+            .proxy
+            .get(&format!("{path}?n=1&{routing}"))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), 200, "{path}");
+        assert_eq!(world.quay.last().path_and_query(), format!("{path}?n=1"));
+        let link = header(&response, "link").expect("next page link");
+        let (target, params) = link.strip_prefix('<').unwrap().split_once('>').unwrap();
+        assert!(
+            params.split(';').any(|part| part.trim() == r#"rel="next""#),
+            "{link}"
+        );
+        let (next_path, next_query) = target.split_once('?').unwrap();
+        assert_eq!(next_path, path);
+        let mut next_query: Vec<_> = form_urlencoded::parse(next_query.as_bytes())
+            .into_owned()
+            .collect();
+        next_query.sort_unstable();
+        assert_eq!(
+            next_query,
+            [("last", last), ("n", "1"), ("ns", "quay.io")]
+                .map(|(key, value)| (key.to_owned(), value.to_owned())),
+            "{link}"
+        );
+        let next = world.proxy.get(target).send().await.unwrap();
+        assert_eq!(next.status(), 200, "{link}");
+        assert_eq!(next.text().await.unwrap(), "second page");
+        let upstream = world.quay.last();
+        assert_eq!(upstream.uri.path(), path);
+        assert_eq!(query_values(&upstream, "last"), [last]);
+        assert_eq!(query_values(&upstream, "n"), ["1"]);
+        assert_eq!(query_pairs(&upstream).len(), 2);
+    }
+    assert_eq!(world.hub.count(), 0);
+    assert_eq!(world.auth.count(), 0);
 }
 
 #[tokio::test]
@@ -1269,35 +1591,33 @@ async fn compressed_body_and_headers_are_passed_through_unchanged() {
 
 #[tokio::test]
 async fn upstream_request_headers_follow_the_base_header_rules() {
-    let world = World::hub_only(canned(200, &[], "ok")).await;
+    let world = World::start(
+        &[("AUTH_MODE", "noauth")],
+        Mocks {
+            hub: canned(200, &[], "ok"),
+            ..Mocks::default()
+        },
+    )
+    .await;
 
-    world
-        .proxy
-        .get("/v2/_catalog")
+    let response = with_client_credentials(world.proxy.get("/v2/_catalog"))
         .header("User-Agent", "podman/5.0")
         .header("Accept", "application/json")
         .header("Accept-Language", "de")
-        .header("Authorization", "Bearer client-token")
-        .header("X-Amz-Content-Sha256", "client-sha")
         .header("Cache-Control", "no-cache")
-        .header("Cookie", "session=1")
         .header("Range", "bytes=0-10")
         .header("X-Forwarded-For", "203.0.113.9")
         .send()
         .await
         .unwrap();
 
+    assert_eq!(response.status(), 200);
     let upstream = world.hub.last();
     assert_eq!(upstream.header("user-agent"), Some("podman/5.0"));
     assert_eq!(upstream.header("accept"), Some("application/json"));
     assert_eq!(upstream.header("accept-language"), Some("de"));
-    assert_eq!(
-        upstream.header("authorization"),
-        Some("Bearer client-token")
-    );
-    assert_eq!(upstream.header("x-amz-content-sha256"), Some("client-sha"));
+    assert_upstream_credentials(&upstream, None);
     assert_eq!(upstream.header("cache-control"), Some("max-age=0"));
-    assert_eq!(upstream.header("cookie"), None);
     assert_eq!(upstream.header("range"), None);
     assert_eq!(upstream.header("x-forwarded-for"), None);
 }
@@ -1317,21 +1637,19 @@ async fn upstream_request_headers_use_defaults_when_client_sends_none() {
 }
 
 #[tokio::test]
-async fn content_request_without_repository_match_is_forwarded_with_base_headers_only() {
+async fn unsupported_registry_paths_return_not_found_without_contacting_upstreams() {
     let world = World::hub_only(canned(200, &[], "ok")).await;
 
-    let response = world
-        .proxy
-        .get("/v2/blobs/uploads?x=1")
-        .header("Authorization", "Bearer client-token")
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), 200);
-    assert_eq!(world.auth.count(), 0);
-    assert_eq!(world.hub.last().path_and_query(), "/v2/blobs/uploads?x=1");
-    assert_eq!(world.hub.last().header("authorization"), None);
+    for target in [
+        "/v2/blobs/uploads?x=1",
+        "/v2/org/app/manifests/latest/extra",
+        "/v2/org/app/tags/latest",
+        "/other?ns=docker.io",
+    ] {
+        let response = world.proxy.get(target).send().await.unwrap();
+        assert_eq!(response.status(), 404, "{target}");
+    }
+    assert_eq!(world.upstream_request_count(), 0);
 }
 
 #[tokio::test]
@@ -1445,12 +1763,15 @@ async fn unreachable_upstream_returns_bad_gateway_json() {
 }
 
 #[tokio::test]
-async fn cors_preflight_is_answered_without_contacting_upstream() {
+async fn cors_preflight_is_answered_locally_even_with_malformed_query() {
     let world = World::hub_only(canned(200, &[], "ok")).await;
 
     let response = world
         .proxy
-        .request(reqwest::Method::OPTIONS, "/v2/nginx/manifests/latest")
+        .request(
+            reqwest::Method::OPTIONS,
+            "/v2/nginx/manifests/latest?ns=%GG",
+        )
         .header("Origin", "https://app.example.com")
         .header("Access-Control-Request-Method", "GET")
         .header("Access-Control-Request-Headers", "authorization")

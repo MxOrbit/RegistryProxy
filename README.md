@@ -34,11 +34,11 @@ docker run -d -p 3000:3000 registry-proxy
 | `PORT`       | `3000`                   | 监听端口                                  |
 | `MODE`       | `single`                 | `single` 单一上游 / `route` 根据子域名路由       |
 | `UPSTREAM`   | `registry-1.docker.io`   | 单一模式下的上游地址                            |
-| `AUTH_URL`   | `https://auth.docker.io` | Docker 认证服务器                          |
+| `AUTH_URL`   | `https://auth.docker.io` | Docker Hub 的匿名 token 服务               |
 | `BLOCKED_UA` | `netcraft`               | 屏蔽的 User-Agent（逗号/空格分隔）               |
-| `AUTH_MODE`  | `passthrough`            | `passthrough` 不做认证 / `basic` 终止认证     |
-| `AUTH_USER`  | -                        | Basic Auth 用户名（`AUTH_MODE=basic` 时必填） |
-| `AUTH_PASS`  | -                        | Basic Auth 密码（`AUTH_MODE=basic` 时必填）  |
+| `AUTH_MODE`  | `noauth`                 | `noauth` 允许匿名访问代理 / `basic` 要求入口 Basic Auth |
+| `AUTH_USER`  | -                        | 代理入口用户名（`AUTH_MODE=basic` 时必填）      |
+| `AUTH_PASS`  | -                        | 代理入口密码（`AUTH_MODE=basic` 时必填）       |
 | `ROUTES`     | -                        | 自定义路由表 JSON，`MODE=route` 时生效          |
 | `CACHE_DIR`  | -                        | blob 缓存目录，设置即启用，见下文                  |
 | `CACHE_GC_THRESHOLD` | -                | 按容量回收的水位，如 `90%:95%`、`80Gi:100Gi`    |
@@ -89,6 +89,11 @@ sudo systemctl restart docker
 
 containerd 等客户端配置镜像加速时会在请求上附带 `?ns=<registry>`，代理按它选择上游。
 `ns` 只能是 Docker Hub（`docker.io`）、`UPSTREAM` 或路由表中的 registry，其他值返回 `403`，避免被当作开放代理。
+代理在本地处理路由参数，回源只携带各端点支持的协议参数。客户端传入未支持的查询参数时返回 `400`。
+
+### 认证
+
+在 `basic` 模式下，客户端使用代理账号登录，凭据只用于代理入口。上游要求 Bearer token 时，代理自行匿名申请，并在内存中按仓库权限范围复用有效 token。上游拒绝匿名访问时返回 `403`。
 
 ## Blob 缓存
 
@@ -144,14 +149,11 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_buffering off;
         proxy_request_buffering off;
     }
 }
 ```
-
-代理会读取 `X-Forwarded-Proto`，用于生成返回给客户端的认证地址，HTTPS 反向代理时请保留这一行。
 
 ## 本地开发
 

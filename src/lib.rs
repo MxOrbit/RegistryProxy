@@ -27,6 +27,7 @@ pub struct AppState {
     pub follow_client: reqwest::Client,
     basic_auth: Option<Arc<[u8]>>,
     cache: Option<Arc<Cache>>,
+    tokens: Arc<proxy::TokenCache>,
 }
 
 impl AppState {
@@ -51,7 +52,7 @@ impl AppState {
         let follow_client = build(reqwest::redirect::Policy::limited(10))?;
         let basic_auth = match &config.auth {
             AuthMode::Basic { user, pass } => Some(Arc::from(auth::expected_header(user, pass))),
-            AuthMode::Passthrough => None,
+            AuthMode::NoAuth => None,
         };
         let cache = config.cache.as_ref().map(Cache::open).transpose()?;
         Ok(AppState {
@@ -60,6 +61,7 @@ impl AppState {
             follow_client,
             basic_auth,
             cache,
+            tokens: Arc::new(proxy::TokenCache::default()),
         })
     }
 }

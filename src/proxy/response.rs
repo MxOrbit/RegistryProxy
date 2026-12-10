@@ -3,17 +3,16 @@ use axum::{
     http::{
         HeaderMap, HeaderValue, Method, StatusCode,
         header::{
-            ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, CACHE_CONTROL, Entry,
-            LOCATION, WWW_AUTHENTICATE,
+            ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, CACHE_CONTROL, LOCATION,
         },
     },
     response::Response,
 };
 use reqwest::Url;
 
-use super::{Proxy, UpstreamError};
+use super::{Proxy, UpstreamError, denied_response};
 
-const DROPPED_HEADERS: [&str; 10] = [
+const DROPPED_HEADERS: [&str; 12] = [
     "connection",
     "keep-alive",
     "proxy-connection",
@@ -24,34 +23,20 @@ const DROPPED_HEADERS: [&str; 10] = [
     "content-security-policy",
     "content-security-policy-report-only",
     "clear-site-data",
+    "www-authenticate",
+    "proxy-authenticate",
 ];
 
 impl Proxy<'_> {
-    /// Turns an upstream response into the client response, optionally following its redirect.
-    pub(super) async fn respond(
-        &self,
-        upstream: reqwest::Response,
-        rewrite_from: &str,
-        follow_redirects: bool,
-    ) -> Result<Response, UpstreamError> {
-        let (status, headers, upstream) = self
-            .prepare(upstream, rewrite_from, follow_redirects)
-            .await?;
-        Ok(self.client_response(status, headers, upstream))
-    }
-
     /// Status and filtered headers for the client, plus the response whose body they belong to.
     pub(super) async fn prepare(
         &self,
         upstream: reqwest::Response,
-        rewrite_from: &str,
-        follow_redirects: bool,
     ) -> Result<(StatusCode, HeaderMap, reqwest::Response), UpstreamError> {
-        if follow_redirects && let Some(location) = redirect_target(&upstream)? {
+        if let Some(location) = redirect_target(&upstream)? {
             return self.follow(upstream, location).await;
         }
-        let mut headers = filtered_headers(upstream.headers());
-        rewrite_www_authenticate(&mut headers, rewrite_from, &self.self_url);
+        let headers = filtered_headers(upstream.headers());
         Ok((upstream.status(), headers, upstream))
     }
 
@@ -77,25 +62,37 @@ impl Proxy<'_> {
     pub(super) fn client_response(
         &self,
         status: StatusCode,
-        mut headers: HeaderMap,
+        headers: HeaderMap,
         upstream: reqwest::Response,
     ) -> Response {
-        headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-        headers.insert(ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("*"));
-        let body = if self.method == Method::HEAD {
-            Body::empty()
+        let mut response = if status == StatusCode::UNAUTHORIZED {
+            denied_response("upstream rejected anonymous access")
         } else {
-            Body::from_stream(upstream.bytes_stream())
+            let body = if self.method == Method::HEAD {
+                Body::empty()
+            } else {
+                Body::from_stream(upstream.bytes_stream())
+            };
+            let mut response = Response::new(body);
+            *response.status_mut() = status;
+            *response.headers_mut() = headers;
+            response
         };
-        let mut response = Response::new(body);
-        *response.status_mut() = status;
-        *response.headers_mut() = headers;
+        response
+            .headers_mut()
+            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        response
+            .headers_mut()
+            .insert(ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("*"));
         response
     }
 }
 
 /// The resolved `Location` when the response is a redirect (3xx, or an absolute `http` URL).
 fn redirect_target(response: &reqwest::Response) -> Result<Option<Url>, UpstreamError> {
+    if !response.status().is_success() && !response.status().is_redirection() {
+        return Ok(None);
+    }
     let Some(location) = response
         .headers()
         .get(LOCATION)
@@ -127,24 +124,6 @@ fn copy_missing_docker_headers(first: &HeaderMap, headers: &mut HeaderMap) {
             }
         }
     }
-}
-
-fn rewrite_www_authenticate(headers: &mut HeaderMap, from: &str, to: &str) {
-    if let Entry::Occupied(mut entry) = headers.entry(WWW_AUTHENTICATE) {
-        for value in entry.iter_mut() {
-            if let Some(rewritten) = replace_in_value(value, from, to) {
-                *value = rewritten;
-            }
-        }
-    }
-}
-
-fn replace_in_value(value: &HeaderValue, from: &str, to: &str) -> Option<HeaderValue> {
-    let text = std::str::from_utf8(value.as_bytes()).ok()?;
-    if from.is_empty() || !text.contains(from) {
-        return None;
-    }
-    HeaderValue::from_str(&text.replace(from, to)).ok()
 }
 
 #[cfg(test)]
@@ -201,37 +180,5 @@ mod tests {
         assert_eq!(headers["docker-distribution-api-version"], "final");
         assert_eq!(headers["content-length"], "42");
         assert!(!headers.contains_key("location"));
-    }
-
-    #[test]
-    fn rewrites_every_www_authenticate_occurrence() {
-        let mut headers = HeaderMap::new();
-        headers.append(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(
-                r#"Bearer realm="https://auth.docker.io/token",service="https://auth.docker.io""#,
-            ),
-        );
-        headers.append(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(r#"Basic realm="other""#),
-        );
-        headers.append(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_bytes(b"Bearer realm=\"\xff\"").unwrap(),
-        );
-
-        rewrite_www_authenticate(
-            &mut headers,
-            "https://auth.docker.io",
-            "https://mirror.test",
-        );
-        let values: Vec<_> = headers.get_all(WWW_AUTHENTICATE).iter().collect();
-        assert_eq!(
-            values[0],
-            r#"Bearer realm="https://mirror.test/token",service="https://mirror.test""#
-        );
-        assert_eq!(values[1], r#"Basic realm="other""#);
-        assert_eq!(values[2].as_bytes(), b"Bearer realm=\"\xff\"");
     }
 }

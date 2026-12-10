@@ -23,25 +23,24 @@ impl Proxy<'_> {
         cache: &Arc<Cache>,
         hex: &str,
         path: &str,
-        query: Option<&str>,
     ) -> Result<Response, UpstreamError> {
         match cache.lookup(hex).await {
             Lookup::Hit(source) => {
                 debug!(digest = hex, "cache hit");
                 return Ok(self.blob_response(hex, source));
             }
-            Lookup::Unusable => return self.passthrough_content(path, query).await,
+            Lookup::Unusable => return self.uncached_blob(path).await,
             Lookup::Miss => debug!(digest = hex, "cache miss"),
         }
         if self.method != Method::GET || cache.is_paused() {
-            return self.passthrough_content(path, query).await;
+            return self.uncached_blob(path).await;
         }
         let filler = match cache.join(hex) {
             Join::Owner(filler) => filler,
             Join::Follower(progress) => {
                 return match cache::follow(progress).await {
                     Some(source) => Ok(self.blob_response(hex, source)),
-                    None => self.passthrough_content(path, query).await,
+                    None => self.uncached_blob(path).await,
                 };
             }
         };
@@ -53,11 +52,11 @@ impl Proxy<'_> {
             }
             Lookup::Unusable => {
                 drop(filler);
-                return self.passthrough_content(path, query).await;
+                return self.uncached_blob(path).await;
             }
             Lookup::Miss => {}
         }
-        let (status, headers, upstream) = self.fetch_content(path, query).await?;
+        let (status, headers, upstream) = self.fetch_content(path, None).await?;
         let length = headers
             .get(CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
@@ -78,12 +77,8 @@ impl Proxy<'_> {
         Ok(self.client_response(status, headers, upstream))
     }
 
-    async fn passthrough_content(
-        &self,
-        path: &str,
-        query: Option<&str>,
-    ) -> Result<Response, UpstreamError> {
-        let (status, headers, upstream) = self.fetch_content(path, query).await?;
+    async fn uncached_blob(&self, path: &str) -> Result<Response, UpstreamError> {
+        let (status, headers, upstream) = self.fetch_content(path, None).await?;
         Ok(self.client_response(status, headers, upstream))
     }
 

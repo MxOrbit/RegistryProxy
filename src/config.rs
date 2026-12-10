@@ -29,14 +29,14 @@ impl Mode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthMode {
-    Passthrough,
+    NoAuth,
     Basic { user: String, pass: String },
 }
 
 impl AuthMode {
     pub fn as_str(&self) -> &'static str {
         match self {
-            AuthMode::Passthrough => "passthrough",
+            AuthMode::NoAuth => "noauth",
             AuthMode::Basic { .. } => "basic",
         }
     }
@@ -132,12 +132,23 @@ impl Config {
             .trim_end_matches('/')
             .to_string();
         match reqwest::Url::parse(&auth_url) {
-            Ok(url) if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() => {}
-            _ => return Err(format!("invalid AUTH_URL {auth_url:?}")),
+            Ok(url)
+                if matches!(url.scheme(), "http" | "https")
+                    && url.host_str().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none() => {}
+            _ => {
+                return Err(
+                    "AUTH_URL must be an HTTP(S) URL without credentials, query or fragment"
+                        .to_string(),
+                );
+            }
         }
 
         let auth = match var("AUTH_MODE").map(|m| m.to_ascii_lowercase()).as_deref() {
-            None | Some("passthrough") => AuthMode::Passthrough,
+            None | Some("noauth") => AuthMode::NoAuth,
             Some("basic") => match (var("AUTH_USER"), var("AUTH_PASS")) {
                 (Some(user), Some(pass)) => AuthMode::Basic { user, pass },
                 _ => {
@@ -146,7 +157,7 @@ impl Config {
             },
             Some(other) => {
                 return Err(format!(
-                    "invalid AUTH_MODE {other:?}, expected passthrough or basic"
+                    "invalid AUTH_MODE {other:?}, expected noauth or basic"
                 ));
             }
         };
@@ -243,10 +254,11 @@ impl Config {
 }
 
 fn validate_host(name: &str, value: &str) -> Result<(), String> {
-    if value.contains('/') || value.chars().any(char::is_whitespace) {
-        return Err(format!(
-            "{name} must be a registry host such as quay.io, got {value:?}"
-        ));
+    if value.contains(['/', '\\', '@', '?', '#'])
+        || value.chars().any(char::is_whitespace)
+        || reqwest::Url::parse(&format!("https://{value}")).is_err()
+    {
+        return Err(format!("{name} must be a registry host such as quay.io"));
     }
     Ok(())
 }
@@ -346,13 +358,13 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_the_original_service() {
+    fn uses_default_configuration() {
         let config = config(&[]).unwrap();
         assert_eq!(config.port, 3000);
         assert_eq!(config.mode, Mode::Single);
         assert_eq!(config.upstream, DOCKER_HUB);
         assert_eq!(config.auth_url, "https://auth.docker.io");
-        assert_eq!(config.auth, AuthMode::Passthrough);
+        assert_eq!(config.auth, AuthMode::NoAuth);
         assert_eq!(config.blocked_ua, vec!["netcraft"]);
         assert_eq!(config.routes.len(), DEFAULT_ROUTES.len());
         assert_eq!(config.upstream_scheme, "https");
@@ -538,7 +550,9 @@ mod tests {
             &[("ROUTES", r#"["quay.io"]"#)],
             &[("ROUTES", r#"{"quay":1}"#)],
             &[("UPSTREAM", "https://quay.io")],
+            &[("UPSTREAM", "user:pass@registry.test")],
             &[("AUTH_URL", "auth.docker.io")],
+            &[("AUTH_URL", "https://user:pass@auth.test")],
         ] {
             assert!(config(vars).is_err(), "expected error for {vars:?}");
         }

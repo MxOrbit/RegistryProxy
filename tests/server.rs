@@ -79,6 +79,10 @@ async fn basic_auth_answers_v2_ping_itself() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(
+            response.headers()["docker-distribution-api-version"],
+            "registry/2.0"
+        );
         let body: serde_json::Value = response.json_body().await;
         assert_eq!(body, serde_json::json!({}));
     }
@@ -93,12 +97,17 @@ async fn basic_auth_strips_credentials_before_proxying() {
     let response = proxy
         .get("/v2/_catalog")
         .basic_auth("alice", Some("s3cret"))
+        .header(header::PROXY_AUTHORIZATION, "Basic should-stay-local")
+        .header(header::COOKIE, "session=local")
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(recorder.count(), 1);
-    assert_eq!(recorder.last().header("authorization"), None);
+    let request = recorder.last();
+    for header in ["authorization", "proxy-authorization", "cookie"] {
+        assert_eq!(request.header(header), None);
+    }
 }
 
 #[tokio::test]

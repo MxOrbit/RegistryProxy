@@ -16,9 +16,7 @@ pub(crate) fn expected_header(user: &str, pass: &str) -> Vec<u8> {
     format!("Basic {encoded}").into_bytes()
 }
 
-/// Terminating Basic Auth: a valid `Authorization` header is consumed here and never
-/// reaches the upstream. `/v2/` is answered directly because forwarding it would
-/// return the upstream Bearer challenge and make `docker login` fail.
+/// Checks the proxy's Basic credentials before the registry routes are handled.
 pub(crate) async fn basic_auth(
     State(state): State<AppState>,
     mut req: Request,
@@ -44,10 +42,6 @@ pub(crate) async fn basic_auth(
             })),
         )
             .into_response();
-    }
-
-    if matches!(req.uri().path(), "/v2/" | "/v2") {
-        return Json(json!({})).into_response();
     }
 
     req.headers_mut().remove(header::AUTHORIZATION);

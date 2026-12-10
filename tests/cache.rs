@@ -698,7 +698,7 @@ async fn truncated_upstream_body_fails_the_client_and_is_not_cached() {
 }
 
 #[tokio::test]
-async fn non_routing_query_bypasses_the_cache() {
+async fn unsupported_blob_queries_are_rejected_before_cache_or_upstream() {
     let dir = CacheDir::new("query");
     let cached_blob = patterned_bytes(3000);
     let cached_hex = sha256_hex(&cached_blob);
@@ -719,28 +719,17 @@ async fn non_routing_query_bypasses_the_cache() {
     );
     assert_eq!(world.hub.count(), 0);
 
-    let response = world
-        .proxy
-        .get(&format!("{}?sig=abc", blob_path(&cached_hex)))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 404);
-    assert_eq!(world.hub.count(), 1);
-
-    let response = world
-        .proxy
-        .get(&format!("{}?sig=abc", blob_path(&upstream_hex)))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(
-        response.bytes().await.unwrap().as_ref(),
-        upstream.as_slice()
-    );
-    assert_eq!(world.hub.count(), 2);
-    assert!(world.hub.last().path_and_query().ends_with("sig=abc"));
+    for hex in [&cached_hex, &upstream_hex] {
+        let response = world
+            .proxy
+            .get(&format!("{}?sig=abc", blob_path(hex)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+    }
+    assert_eq!(world.hub.count(), 0);
+    assert_eq!(world.auth.count(), 0);
     assert!(dir.tmp_is_empty());
     assert!(!dir.blob(&upstream_hex).exists());
 }
