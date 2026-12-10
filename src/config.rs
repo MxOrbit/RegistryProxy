@@ -1,5 +1,10 @@
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
+mod upstream_auth;
+
+use upstream_auth::UpstreamAuth;
+pub(crate) use upstream_auth::UpstreamCredential;
+
 pub const DOCKER_HUB: &str = "registry-1.docker.io";
 
 const DEFAULT_ROUTES: &[(&str, &str)] = &[
@@ -68,6 +73,7 @@ pub struct Config {
     pub blocked_ua: Vec<String>,
     pub auth_url: String,
     pub auth: AuthMode,
+    upstream_auth: UpstreamAuth,
     pub cache: Option<CacheConfig>,
     /// Scheme used to reach upstream registries. Always `https` in production;
     /// integration tests switch it to `http` to talk to local mock servers.
@@ -162,6 +168,11 @@ impl Config {
             }
         };
 
+        let upstream_auth = var("UPSTREAM_AUTH_FILE")
+            .map(|path| UpstreamAuth::load(&path))
+            .transpose()?
+            .unwrap_or_default();
+
         let cache = match var("CACHE_DIR") {
             None => None,
             Some(dir) => Some(CacheConfig {
@@ -187,9 +198,18 @@ impl Config {
             blocked_ua,
             auth_url,
             auth,
+            upstream_auth,
             cache,
             upstream_scheme: "https".to_string(),
         })
+    }
+
+    pub fn has_upstream_auth(&self) -> bool {
+        !self.upstream_auth.is_empty()
+    }
+
+    pub(crate) fn upstream_credential(&self, upstream: &str) -> Option<&UpstreamCredential> {
+        self.upstream_auth.credential(upstream)
     }
 
     /// Picks the upstream registry for a request.
@@ -369,6 +389,38 @@ mod tests {
         assert_eq!(config.routes.len(), DEFAULT_ROUTES.len());
         assert_eq!(config.upstream_scheme, "https");
         assert!(config.cache.is_none());
+        assert!(!config.has_upstream_auth());
+    }
+
+    #[test]
+    fn loads_upstream_auth_when_config_is_built() {
+        let path = std::env::temp_dir().join(format!(
+            "registryproxy-upstream-auth-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::UNIX_EPOCH
+                .elapsed()
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::write(
+            &path,
+            r#"{"REGISTRY.EXAMPLE:443":{"username":"test-user","password":"test-secret"}}"#,
+        )
+        .unwrap();
+        let loaded = config(&[("UPSTREAM_AUTH_FILE", path.to_str().unwrap())]);
+        std::fs::remove_file(&path).unwrap();
+
+        let loaded = loaded.unwrap().clone();
+        assert_eq!(loaded.auth, AuthMode::NoAuth);
+        assert!(loaded.has_upstream_auth());
+        let credential = loaded.upstream_credential("registry.example").unwrap();
+        assert_eq!(credential.identity(), "test-user");
+        assert!(credential.authorization().is_sensitive());
+        assert!(!format!("{loaded:?}").contains("test-user"));
+        assert!(!format!("{loaded:?}").contains("test-secret"));
+        let err = config(&[("UPSTREAM_AUTH_FILE", path.to_str().unwrap())]).unwrap_err();
+        assert!(err.starts_with("failed to read UPSTREAM_AUTH_FILE"));
+        assert!(!err.contains(path.to_str().unwrap()));
     }
 
     #[test]

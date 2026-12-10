@@ -1,8 +1,12 @@
 use std::process::ExitCode;
 
-use registry_proxy::{AppState, Config, config::Mode, router};
+use registry_proxy::{
+    AppState, Config,
+    config::{AuthMode, Mode},
+    router,
+};
 use tokio::net::TcpListener;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -23,6 +27,11 @@ async fn main() -> ExitCode {
     let port = config.port;
     let mode = config.mode;
     let auth = config.auth.as_str();
+    if matches!(config.auth, AuthMode::NoAuth) && config.has_upstream_auth() {
+        warn!(
+            "AUTH_MODE=noauth allows unauthenticated clients to pull with configured upstream credentials"
+        );
+    }
     let upstream = config.upstream.clone();
     let cache_dir = config.cache.as_ref().map(|cache| cache.dir.clone());
 

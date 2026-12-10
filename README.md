@@ -34,11 +34,12 @@ docker run -d -p 3000:3000 registry-proxy
 | `PORT`       | `3000`                   | 监听端口                                  |
 | `MODE`       | `single`                 | `single` 单一上游 / `route` 根据子域名路由       |
 | `UPSTREAM`   | `registry-1.docker.io`   | 单一模式下的上游地址                            |
-| `AUTH_URL`   | `https://auth.docker.io` | Docker Hub 的匿名 token 服务               |
+| `AUTH_URL`   | `https://auth.docker.io` | Docker Hub 的 token 服务              |
 | `BLOCKED_UA` | `netcraft`               | 屏蔽的 User-Agent（逗号/空格分隔）               |
 | `AUTH_MODE`  | `noauth`                 | `noauth` 允许匿名访问代理 / `basic` 要求入口 Basic Auth |
 | `AUTH_USER`  | -                        | 代理入口用户名（`AUTH_MODE=basic` 时必填）      |
 | `AUTH_PASS`  | -                        | 代理入口密码（`AUTH_MODE=basic` 时必填）       |
+| `UPSTREAM_AUTH_FILE` | -               | 上游 registry 凭据 JSON 文件路径，启动时读取一次 |
 | `ROUTES`     | -                        | 自定义路由表 JSON，`MODE=route` 时生效          |
 | `CACHE_DIR`  | -                        | blob 缓存目录，设置即启用，见下文                  |
 | `CACHE_GC_THRESHOLD` | -                | 按容量回收的水位，如 `90%:95%`、`80Gi:100Gi`    |
@@ -93,11 +94,37 @@ containerd 等客户端配置镜像加速时会在请求上附带 `?ns=<registry
 
 ### 认证
 
-在 `basic` 模式下，客户端使用代理账号登录，凭据只用于代理入口。上游要求 Bearer token 时，代理自行匿名申请，并在内存中按仓库权限范围复用有效 token。上游拒绝匿名访问时返回 `403`。
+在 `basic` 模式下，客户端使用代理账号登录，凭据只用于代理入口。未配置上游凭据的 registry 继续使用匿名回源，代理在上游要求 Bearer token 时自行匿名申请。上游返回 `401` 时，代理向客户端返回 `403`。
+
+### 上游 Registry 凭据
+
+```json
+{
+  "registry.example.com:8443": {
+    "username": "pull-bot",
+    "password": "replace-with-a-robot-secret",
+    "trustedrealms": ["https://auth.example.com:443/"]
+  },
+  "registry-1.docker.io": {
+    "username": "docker-user",
+    "password": "replace-with-a-personal-access-token"
+  }
+}
+```
+
+registry 键使用 `host[:port]`，按规范化后的主机名和 HTTPS 端口精确匹配。主机名大小写等价，省略端口等同于 `:443`。通过 `ns=docker.io` 访问 Docker Hub 时，凭据键使用 `registry-1.docker.io`。`username` 和 `password` 必须是非空字符串，且不能包含控制字符，用户名也不能包含冒号。`password` 可以填写密码、PAT 或机器人账号密钥。
+
+对于配置了凭据的 registry，代理在拉取时使用该账号交换 Bearer token，或响应同源 HTTPS registry 的 Basic 认证挑战。代理按上游、账号和仓库权限范围在内存中复用有效 token。`AUTH_MODE=noauth` 仍可启动并记录警告，此时所有能访问代理的客户端都能借用上游账号的拉取权限。请使用仅有必要仓库拉取权限的账号。
+
+凭据可以发送到同源 HTTPS token 服务，Docker Hub 还内置允许 `https://auth.docker.io:443`。跨源 token 服务必须通过可选的 `trustedrealms` 显式授权。每项只接受 `https://host[:port]`，可带末尾 `/`。主机和有效端口必须精确匹配，配置值禁止通配符、用户信息、其他路径、查询参数和片段。携带凭据的 token 请求只跟随同源重定向。
+
+上游拒绝配置的凭据，或 token 服务超出信任范围时，代理返回 `403`。携带凭据的 token 请求遇到连接错误、被禁止的重定向或无效 token 响应时，代理返回 `502`。
 
 ## Blob 缓存
 
 设置 `CACHE_DIR` 后，镜像层等 blob 会按 digest 缓存到本地磁盘，再次拉取时直接从磁盘返回，不再请求上游。manifest 和 tag 仍然每次回源，所以 tag 更新会立即生效。同一个 blob 同时被多个客户端拉取时，只回源一次。
+
+blob 缓存按 digest 在上游和客户端之间共享，缓存命中时会跳过上游鉴权。启用缓存时，撤销凭据或缩小账号权限后，请停止代理，清空 `CACHE_DIR/sha256/` 下的 blob，再重启代理，避免先前缓存的内容继续被访问。
 
 ```bash
 docker run -d \

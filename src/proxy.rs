@@ -24,7 +24,11 @@ use reqwest::Url;
 use serde_json::json;
 use tracing::warn;
 
-use crate::{AppState, cache::is_digest_hex, config::DOCKER_HUB};
+use crate::{
+    AppState,
+    cache::is_digest_hex,
+    config::{DOCKER_HUB, UpstreamCredential},
+};
 
 pub(crate) use token::TokenCache;
 
@@ -58,6 +62,13 @@ pub(crate) async fn handle(State(state): State<AppState>, req: Request) -> Respo
     match proxy.forward(path, query.as_deref()).await {
         Ok(response) => response,
         Err(UpstreamError::InvalidTarget) => invalid_target_response(),
+        Err(UpstreamError::AccessDenied(reason)) => {
+            warn!(
+                upstream = proxy.upstream,
+                "upstream authentication failed: {reason}"
+            );
+            denied_response(reason)
+        }
         Err(UpstreamError::Failed(message)) => {
             warn!(
                 method = %parts.method,
@@ -74,6 +85,8 @@ pub(crate) async fn handle(State(state): State<AppState>, req: Request) -> Respo
 enum UpstreamError {
     /// The request path or query is unsupported; answered with `400`.
     InvalidTarget,
+    /// The configured upstream identity cannot access the resource; answered with `403`.
+    AccessDenied(&'static str),
     /// A failure that happened before the client response started; answered with `502`.
     Failed(String),
 }
@@ -105,7 +118,10 @@ impl<'a> Proxy<'a> {
         Proxy {
             state,
             method: parts.method.clone(),
-            hub: upstream.eq_ignore_ascii_case(DOCKER_HUB),
+            hub: upstream
+                .strip_suffix(":443")
+                .unwrap_or(&upstream)
+                .eq_ignore_ascii_case(DOCKER_HUB),
             upstream,
             base_headers: base_headers(&parts.headers),
             range: parts.headers.contains_key(RANGE),
@@ -142,38 +158,72 @@ impl<'a> Proxy<'a> {
         Ok(self.client_response(status, headers, upstream))
     }
 
-    /// Requests a registry resource with an anonymous repository pull token.
+    /// Requests a registry resource with a proxy-owned upstream identity.
     async fn fetch_content(
         &self,
         path: &str,
         query: Option<&str>,
     ) -> Result<(StatusCode, HeaderMap, reqwest::Response), UpstreamError> {
         let url = self.registry_url(path, query)?;
-        let Some(repo) = repository(path) else {
-            let upstream = self.registry_request(url, None).await?;
-            return self.prepare(upstream).await;
+        let repo = repository(path);
+        let token = match repo {
+            Some(repo) => self.pull_token(repo).await?,
+            None => None,
         };
-
-        let token = self.pull_token(repo).await?;
         let mut upstream = self
             .registry_request(url.clone(), token.as_deref().map(token::PullToken::header))
             .await?;
-        if upstream.status() == StatusCode::UNAUTHORIZED
-            && let Some(fresh) = self
-                .refresh_pull_token(
-                    repo,
-                    token.as_ref(),
-                    token::bearer_challenge(upstream.headers()),
-                )
-                .await?
-        {
-            drop(upstream);
-            upstream = self.registry_request(url, Some(fresh.header())).await?;
-            if upstream.status() == StatusCode::UNAUTHORIZED {
-                self.invalidate_pull_token(repo, &fresh);
+
+        let credential = self.pull_credential();
+        if upstream.status() == StatusCode::UNAUTHORIZED {
+            let challenge = token::bearer_challenge(upstream.headers());
+            if let Some(credential) = credential
+                && (challenge.is_none() || repo.is_none())
+                && token::has_basic_challenge(upstream.headers())
+            {
+                if url.scheme() != "https" {
+                    return Err(UpstreamError::AccessDenied(
+                        "upstream Basic authentication requires HTTPS",
+                    ));
+                }
+                if let (Some(repo), Some(rejected)) = (repo, token.as_ref()) {
+                    self.invalidate_pull_token(repo, rejected);
+                }
+                drop(upstream);
+                upstream = self
+                    .registry_request(url, Some(credential.authorization()))
+                    .await?;
+            } else if let Some(repo) = repo
+                && let Some(fresh) = self
+                    .refresh_pull_token(repo, token.as_ref(), challenge)
+                    .await?
+            {
+                drop(upstream);
+                upstream = self.registry_request(url, Some(fresh.header())).await?;
+                if upstream.status() == StatusCode::UNAUTHORIZED {
+                    self.invalidate_pull_token(repo, &fresh);
+                }
             }
         }
+        if credential.is_some()
+            && matches!(
+                upstream.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            )
+        {
+            return Err(UpstreamError::AccessDenied(
+                "upstream registry rejected configured credentials",
+            ));
+        }
         self.prepare(upstream).await
+    }
+
+    fn pull_credential(&self) -> Option<&UpstreamCredential> {
+        if self.method == Method::GET || self.method == Method::HEAD {
+            self.state.config.upstream_credential(&self.upstream)
+        } else {
+            None
+        }
     }
 
     async fn registry_request(

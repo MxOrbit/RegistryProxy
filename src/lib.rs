@@ -25,6 +25,8 @@ pub struct AppState {
     pub client: reqwest::Client,
     /// Upstream client that follows up to 10 redirects, used for blob downloads.
     pub follow_client: reqwest::Client,
+    /// Token exchange only follows redirects within the original sign-in origin.
+    token_client: reqwest::Client,
     basic_auth: Option<Arc<[u8]>>,
     cache: Option<Arc<Cache>>,
     tokens: Arc<proxy::TokenCache>,
@@ -50,6 +52,11 @@ impl AppState {
         };
         let client = build(reqwest::redirect::Policy::none())?;
         let follow_client = build(reqwest::redirect::Policy::limited(10))?;
+        let token_client = if config.has_upstream_auth() {
+            build(token_redirect_policy())?
+        } else {
+            client.clone()
+        };
         let basic_auth = match &config.auth {
             AuthMode::Basic { user, pass } => Some(Arc::from(auth::expected_header(user, pass))),
             AuthMode::NoAuth => None,
@@ -59,11 +66,32 @@ impl AppState {
             config: Arc::new(config),
             client,
             follow_client,
+            token_client,
             basic_auth,
             cache,
             tokens: Arc::new(proxy::TokenCache::default()),
         })
     }
+}
+
+fn token_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let target = attempt.url();
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many token service redirects");
+        }
+        if attempt
+            .previous()
+            .first()
+            .is_some_and(|initial| target.origin() == initial.origin())
+            && target.username().is_empty()
+            && target.password().is_none()
+        {
+            attempt.follow()
+        } else {
+            attempt.error("token service redirect left the original origin")
+        }
+    })
 }
 
 /// Shared reqwest settings: rustls with bundled Mozilla roots, no automatic decompression,

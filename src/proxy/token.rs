@@ -6,8 +6,8 @@ use std::{
 };
 
 use axum::http::{
-    HeaderMap, HeaderValue, Method,
-    header::{ACCEPT_ENCODING, WWW_AUTHENTICATE},
+    HeaderMap, HeaderValue, Method, StatusCode,
+    header::{ACCEPT_ENCODING, AUTHORIZATION, WWW_AUTHENTICATE},
 };
 use reqwest::Url;
 use tokio::sync::watch;
@@ -43,6 +43,7 @@ impl PullToken {
 struct PullScope {
     origin: String,
     repo: String,
+    identity: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -118,7 +119,10 @@ impl TokenCacheInner {
     }
 
     fn insert(&mut self, scope: &PullScope, token: &Arc<PullToken>) {
-        let key_bytes = scope.origin.len() + scope.repo.len() + token.endpoint.as_str().len();
+        let key_bytes = scope.origin.len()
+            + scope.repo.len()
+            + scope.identity.as_ref().map_or(0, String::len)
+            + token.endpoint.as_str().len();
         if key_bytes > MAX_CACHED_ENTRY_BYTES {
             return;
         }
@@ -352,6 +356,9 @@ impl Proxy<'_> {
         Some(PullScope {
             origin: self.registry_origin(),
             repo: repo.to_owned(),
+            identity: self
+                .pull_credential()
+                .map(|credential| credential.identity().to_owned()),
         })
     }
 
@@ -380,7 +387,7 @@ impl Proxy<'_> {
                 rejected,
                 || async move {
                     match self.request_pull_token(endpoint).await {
-                        Err(_) if !self.hub => Ok(None),
+                        Err(_) if !self.hub && self.pull_credential().is_none() => Ok(None),
                         result => result,
                     }
                 },
@@ -389,21 +396,70 @@ impl Proxy<'_> {
     }
 
     async fn request_pull_token(&self, endpoint: Url) -> PullResult {
+        let credential = self.pull_credential();
+        let mut headers = self.internal_headers();
+        let client = if let Some(credential) = credential {
+            let upstream = Url::parse(&self.registry_origin())?;
+            let docker_hub_auth = self.hub
+                && endpoint.host_str() == Some("auth.docker.io")
+                && endpoint.port().is_none();
+            if upstream.scheme() != "https"
+                || endpoint.scheme() != "https"
+                || !endpoint.username().is_empty()
+                || endpoint.password().is_some()
+                || !(endpoint.origin() == upstream.origin()
+                    || docker_hub_auth
+                    || credential.trusts_realm(&endpoint))
+            {
+                return Err(UpstreamError::AccessDenied(
+                    "untrusted upstream token service",
+                ));
+            }
+            headers.insert(AUTHORIZATION, credential.authorization().clone());
+            &self.state.token_client
+        } else {
+            &self.state.client
+        };
         let response = self
-            .send(
-                &self.state.client,
-                Method::GET,
-                endpoint.clone(),
-                self.internal_headers(),
-            )
-            .await?;
+            .send(client, Method::GET, endpoint.clone(), headers)
+            .await
+            .map_err(|err| {
+                if credential.is_some() {
+                    err.without_url()
+                } else {
+                    err
+                }
+            })?;
         let success = response.status().is_success();
+        if credential.is_some() && !success {
+            return Err(match response.status() {
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => UpstreamError::AccessDenied(
+                    "upstream token service rejected configured credentials",
+                ),
+                status => {
+                    UpstreamError::Failed(format!("upstream token service returned {status}"))
+                }
+            });
+        }
         if !self.hub && !success {
             return Ok(None);
         }
         // Hub's direct exchange reports malformed response bodies as upstream errors.
-        let json = serde_json::from_slice(&response.bytes().await?)?;
-        Ok(bearer_from_json(&json).filter(|_| success).map(|header| {
+        let body = response.bytes().await.map_err(|err| {
+            if credential.is_some() {
+                err.without_url()
+            } else {
+                err
+            }
+        })?;
+        let json = serde_json::from_slice(&body)?;
+        let header = bearer_from_json(&json).filter(|_| success);
+        if credential.is_some() && header.is_none() {
+            return Err(UpstreamError::Failed(
+                "upstream token service returned no usable token".into(),
+            ));
+        }
+        Ok(header.map(|header| {
             Arc::new(PullToken {
                 header,
                 endpoint,
@@ -426,15 +482,23 @@ pub(super) fn bearer_challenge(headers: &HeaderMap) -> Option<&HeaderValue> {
     })
 }
 
-impl Challenge {
-    fn from_header(header: &HeaderValue) -> Option<Self> {
-        Self::parse(std::str::from_utf8(header.as_bytes()).ok()?)
-    }
+pub(super) fn has_basic_challenge(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|header| header.to_str().ok())
+        .any(|header| {
+            challenge_parts(header)
+                .filter_map(scheme_and_params)
+                .any(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
+        })
+}
 
-    fn parse(header: &str) -> Option<Self> {
-        let mut quoted = false;
-        let mut escaped = false;
-        let parts = header.split(|ch: char| {
+fn challenge_parts(header: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    let mut escaped = false;
+    header
+        .split(move |ch: char| {
             if escaped {
                 escaped = false;
             } else if quoted && ch == '\\' {
@@ -443,13 +507,24 @@ impl Challenge {
                 quoted = !quoted;
             }
             ch == ',' && !quoted
-        });
+        })
+        .map(str::trim)
+}
+
+fn scheme_and_params(part: &str) -> Option<(&str, &str)> {
+    part.split_once(|ch: char| ch.is_ascii_whitespace())
+        .filter(|(name, rest)| !name.contains('=') && !rest.trim_start().starts_with('='))
+}
+
+impl Challenge {
+    fn from_header(header: &HeaderValue) -> Option<Self> {
+        Self::parse(std::str::from_utf8(header.as_bytes()).ok()?)
+    }
+
+    fn parse(header: &str) -> Option<Self> {
         let mut params = None;
-        for part in parts.map(str::trim) {
-            let scheme = part
-                .split_once(|ch: char| ch.is_ascii_whitespace())
-                .filter(|(name, rest)| !name.contains('=') && !rest.trim_start().starts_with('='));
-            match scheme {
+        for part in challenge_parts(header) {
+            match scheme_and_params(part) {
                 Some(_) if params.is_some() => break,
                 Some((name, rest)) if name.eq_ignore_ascii_case("bearer") => {
                     params = Some(quoted_params(rest));
@@ -718,6 +793,7 @@ mod tests {
         PullScope {
             origin: "https://registry.test".into(),
             repo: "user/image".into(),
+            identity: None,
         }
     }
 
@@ -749,8 +825,17 @@ mod tests {
             repo: "other-image".into(),
             ..scope.clone()
         };
+        let authenticated = PullScope {
+            identity: Some("mirror-account".into()),
+            ..scope.clone()
+        };
         assert!(cache.cached(&upstream, Some(&token.endpoint)).is_none());
         assert!(cache.cached(&repo, Some(&token.endpoint)).is_none());
+        assert!(
+            cache
+                .cached(&authenticated, Some(&token.endpoint))
+                .is_none()
+        );
 
         cache.invalidate(&scope, &token);
         cache.insert(&scope, &fresh);
