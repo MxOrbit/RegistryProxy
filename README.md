@@ -2,7 +2,7 @@
 
 [![Dockerhub](https://img.shields.io/docker/pulls/mmx233/registry-proxy)](https://hub.docker.com/repository/docker/mmx233/registry-proxy)
 
-自托管的轻量 Docker Registry 镜像代理服务，使用 Rust 编写，镜像基于 `scratch`，只包含一个静态二进制。
+自托管的轻量 Docker Registry 镜像代理服务，使用 Rust 编写。
 
 ## 快速开始
 

@@ -30,7 +30,6 @@ WORKDIR /src
 COPY rust-toolchain.toml ./
 RUN rustup target add \
       x86_64-unknown-linux-musl \
-      arm-unknown-linux-musleabihf \
       armv7-unknown-linux-musleabihf \
       aarch64-unknown-linux-musl
 
@@ -45,7 +44,6 @@ RUN --mount=type=cache,id=target-${TARGETPLATFORM},target=/target \
     set -eu; \
     case "$TARGETPLATFORM" in \
       linux/amd64) rust_target=x86_64-unknown-linux-musl ;; \
-      linux/arm/v6) rust_target=arm-unknown-linux-musleabihf ;; \
       linux/arm/v7) rust_target=armv7-unknown-linux-musleabihf ;; \
       linux/arm64|linux/arm64/v8) rust_target=aarch64-unknown-linux-musl ;; \
       *) echo "unsupported platform: $TARGETPLATFORM" >&2; exit 1 ;; \
@@ -54,7 +52,8 @@ RUN --mount=type=cache,id=target-${TARGETPLATFORM},target=/target \
     install -D "/target/${rust_target}/release/registry-proxy" /out/registry-proxy; \
     mkdir -p /out/cache
 
-FROM scratch
+FROM gcr.io/distroless/static-debian13:nonroot
+WORKDIR /
 COPY --from=build /out/registry-proxy /registry-proxy
 COPY --from=build --chown=65532:65532 /out/cache /cache
 USER 65532:65532
