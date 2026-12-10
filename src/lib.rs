@@ -64,10 +64,9 @@ impl AppState {
     }
 }
 
-/// Shared reqwest settings: ring + bundled Mozilla roots, no automatic decompression,
+/// Shared reqwest settings: rustls with bundled Mozilla roots, no automatic decompression,
 /// no environment proxies, HTTP/1.1, connect and read-idle timeouts but no total timeout.
 pub fn http_client_builder() -> reqwest::Result<reqwest::ClientBuilder> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
         .iter()
         .map(|cert| reqwest::Certificate::from_der(cert.as_ref()))
