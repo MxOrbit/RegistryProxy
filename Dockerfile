@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM --platform=$BUILDPLATFORM rust:1.100.0-slim-bookworm AS build
+FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-bookworm AS build
 
 ARG BUILDARCH
 ARG ZIG_VERSION=0.17.1
