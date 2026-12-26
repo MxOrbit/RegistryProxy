@@ -50,6 +50,8 @@ impl AuthMode {
 #[derive(Clone, Debug)]
 pub struct CacheConfig {
     pub dir: PathBuf,
+    pub temp_max_size: Option<u64>,
+    pub temp_min_free: Option<u64>,
     pub threshold: Option<Threshold>,
     pub ttl: Option<Duration>,
     pub gc_interval: Duration,
@@ -173,10 +175,17 @@ impl Config {
             .transpose()?
             .unwrap_or_default();
 
+        let temp_size = |name: &str| {
+            var(name)
+                .map(|raw| parse_size(&raw).ok_or_else(|| format!("invalid {name} {raw:?}")))
+                .transpose()
+        };
         let cache = match var("CACHE_DIR") {
             None => None,
             Some(dir) => Some(CacheConfig {
                 dir: PathBuf::from(dir),
+                temp_max_size: temp_size("CACHE_TEMP_MAX_SIZE")?,
+                temp_min_free: temp_size("CACHE_TEMP_MIN_FREE")?,
                 threshold: var("CACHE_GC_THRESHOLD")
                     .map(|raw| parse_threshold(&raw))
                     .transpose()?,
@@ -430,6 +439,8 @@ mod tests {
             .cache
             .unwrap();
         assert_eq!(cache.dir, PathBuf::from("/var/cache/registry"));
+        assert_eq!(cache.temp_max_size, None);
+        assert_eq!(cache.temp_min_free, None);
         assert_eq!(cache.threshold, None);
         assert_eq!(cache.ttl, None);
         assert_eq!(cache.gc_interval, Duration::from_secs(300));
@@ -454,6 +465,45 @@ mod tests {
         assert_eq!(cache.gc_interval, Duration::from_secs(30));
 
         assert!(config(&[("CACHE_TTL", "bogus")]).unwrap().cache.is_none());
+    }
+
+    #[test]
+    fn parses_temp_limits_independently() {
+        for (max, min, max_bytes, min_bytes) in [
+            ("10Gi", "2Gi", Some(10 << 30), Some(2 << 30)),
+            ("1024", "", Some(1024), None),
+            ("", "1Mi", None, Some(1 << 20)),
+        ] {
+            let cache = config(&[
+                ("CACHE_DIR", "/cache"),
+                ("CACHE_TEMP_MAX_SIZE", max),
+                ("CACHE_TEMP_MIN_FREE", min),
+            ])
+            .unwrap()
+            .cache
+            .unwrap();
+            assert_eq!(cache.temp_max_size, max_bytes);
+            assert_eq!(cache.temp_min_free, min_bytes);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_temp_limits_when_cache_is_enabled() {
+        for name in ["CACHE_TEMP_MAX_SIZE", "CACHE_TEMP_MIN_FREE"] {
+            for raw in [
+                "0",
+                "-1",
+                "10%",
+                "1GiB",
+                "1:2",
+                "18446744073709551616",
+                "16777216Ti",
+            ] {
+                let error = config(&[("CACHE_DIR", "/cache"), (name, raw)]).unwrap_err();
+                assert!(error.contains(name), "{error}");
+            }
+            assert!(config(&[(name, "bogus")]).unwrap().cache.is_none());
+        }
     }
 
     #[test]

@@ -42,6 +42,8 @@ docker run -d -p 3000:3000 registry-proxy
 | `UPSTREAM_AUTH_FILE` | -               | 上游 registry 凭据 JSON 文件路径，启动时读取一次 |
 | `ROUTES`     | -                        | 自定义路由表 JSON，`MODE=route` 时生效          |
 | `CACHE_DIR`  | -                        | blob 缓存目录，设置即启用，见下文                  |
+| `CACHE_TEMP_MAX_SIZE` | - | 同时下载的临时文件预留上限，如 `10Gi` |
+| `CACHE_TEMP_MIN_FREE` | - | 接纳下载后磁盘至少保留的可用空间，如 `2Gi` |
 | `CACHE_GC_THRESHOLD` | -                | 按容量回收的水位，如 `90%:95%`、`80Gi:100Gi`    |
 | `CACHE_TTL`  | -                        | 按时间回收，blob 最后一次访问后保留多久，如 `7d`      |
 | `CACHE_GC_INTERVAL` | `5m`              | 回收检查间隔                                |
@@ -136,6 +138,8 @@ docker run -d \
   -e CACHE_TTL=30d \
   mmx233/registry-proxy:latest
 ```
+
+已接纳的下载在所有客户端断开后仍会完成。代理在校验长度和摘要后才交付最后一个字节，校验失败时客户端需要重试。两个临时空间限制可独立设置，按声明长度预留，同时扣除尚未写入的预留量。超限或长度未知的请求直接透传，空间恢复后新请求自动参与缓存。
 
 两种回收可以单独或同时开启，都不开启时缓存不会自动清理：
 

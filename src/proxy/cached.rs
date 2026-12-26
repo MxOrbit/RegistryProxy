@@ -14,7 +14,7 @@ use axum::{
 use tracing::debug;
 
 use super::{Proxy, UpstreamError};
-use crate::cache::{self, Cache, Join, Lookup, Source};
+use crate::cache::{self, Cache, CacheKey, Join, Lookup, Source};
 
 impl Proxy<'_> {
     /// Serves a blob from the cache, joining or starting a single upstream download on a miss.
@@ -24,7 +24,8 @@ impl Proxy<'_> {
         hex: &str,
         path: &str,
     ) -> Result<Response, UpstreamError> {
-        match cache.lookup(hex).await {
+        let key = CacheKey::blob(hex).expect("parsed blob digest");
+        match cache.lookup(&key).await {
             Lookup::Hit(source) => {
                 debug!(digest = hex, "cache hit");
                 return Ok(self.blob_response(hex, source));
@@ -35,17 +36,17 @@ impl Proxy<'_> {
         if self.method != Method::GET || cache.is_paused() {
             return self.uncached_blob(path).await;
         }
-        let filler = match cache.join(hex) {
+        let filler = match cache.join(&key) {
             Join::Owner(filler) => filler,
             Join::Follower(progress) => {
-                return match cache::follow(progress).await {
+                return match cache::follow(progress).await? {
                     Some(source) => Ok(self.blob_response(hex, source)),
                     None => self.uncached_blob(path).await,
                 };
             }
         };
         // A fill may have published the blob between the lookup and the join.
-        match cache.lookup(hex).await {
+        match cache.lookup(&key).await {
             Lookup::Hit(source) => {
                 filler.complete(&source);
                 return Ok(self.blob_response(hex, source));
@@ -62,13 +63,14 @@ impl Proxy<'_> {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok());
         let identity = headers
-            .get(CONTENT_ENCODING)
-            .is_none_or(|value| value == "identity");
+            .get_all(CONTENT_ENCODING)
+            .iter()
+            .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"));
         if status == StatusCode::OK
             && identity
-            && let Some(length) = length
+            && let Some(length) = length.filter(|value| i64::try_from(*value).is_ok())
         {
-            return Ok(match filler.start(length, upstream) {
+            return Ok(match filler.start(length, upstream).await? {
                 Ok(source) => self.blob_response(hex, source),
                 Err(upstream) => self.client_response(status, headers, upstream),
             });
@@ -83,7 +85,8 @@ impl Proxy<'_> {
     }
 
     fn blob_response(&self, hex: &str, source: Source) -> Response {
-        let length = source.len();
+        let length = source.len;
+        let content_type = source.content_type.clone();
         let body = if self.method == Method::HEAD {
             Body::empty()
         } else {
@@ -93,10 +96,7 @@ impl Proxy<'_> {
         let mut response = Response::new(body);
         let headers = response.headers_mut();
         headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
-        headers.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/octet-stream"),
-        );
+        headers.insert(CONTENT_TYPE, content_type);
         headers.insert(
             ETAG,
             HeaderValue::from_str(&format!("\"{digest}\"")).unwrap(),
