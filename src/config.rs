@@ -304,6 +304,15 @@ impl Config {
         query: Option<&str>,
         host: Option<&str>,
     ) -> Result<String, String> {
+        self.resolve_target(query, host, false)
+    }
+
+    pub(crate) fn resolve_target(
+        &self,
+        query: Option<&str>,
+        host: Option<&str>,
+        peer: bool,
+    ) -> Result<String, String> {
         let mut ns = None;
         let mut hubhost = None;
         for (key, value) in form_urlencoded::parse(query.unwrap_or("").as_bytes()) {
@@ -323,10 +332,13 @@ impl Config {
                 } else {
                     ns.to_ascii_lowercase()
                 };
-                return self
-                    .is_allowed_upstream(&target)
-                    .then_some(target)
-                    .ok_or(ns);
+                if self.is_allowed_upstream(&target) {
+                    return Ok(target);
+                }
+                if peer && let Some(host) = self.peer_registry(&target) {
+                    return Ok(host);
+                }
+                return Err(ns);
             }
         } else if self.mode == Mode::Route {
             let hostname = match hubhost.filter(|value| !value.is_empty()) {
@@ -365,6 +377,16 @@ impl Config {
                 .routes
                 .values()
                 .any(|route| route.eq_ignore_ascii_case(host))
+    }
+
+    /// A peer sends a canonical authority even if the configured allowlist
+    /// still spells out :443 or uses an uncompressed IPv6 literal.
+    fn peer_registry(&self, ns: &str) -> Option<String> {
+        let target = bridge::registry(ns)?;
+        std::iter::once(&self.upstream)
+            .chain(self.routes.values())
+            .find(|host| bridge::registry(host).as_ref() == Some(&target))
+            .cloned()
     }
 }
 

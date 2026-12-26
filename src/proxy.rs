@@ -60,7 +60,14 @@ pub(crate) async fn handle(State(state): State<AppState>, req: Request) -> Respo
     if state.config.bridge.is_some() && parts.headers.contains_key(protocol::HOP) {
         return Source::Proxy.mark(bad_gateway_response("bridge loop rejected".into()));
     }
-    let Ok(upstream) = state.config.resolve_upstream(client_query, Some(&host)) else {
+    if ping && state.config.bridge.is_some() && client_query.is_none() {
+        return registry_ping(&parts.method);
+    }
+    let Ok(upstream) =
+        state
+            .config
+            .resolve_target(client_query, Some(&host), protocol::is_peer(&parts.headers))
+    else {
         return Source::Unsupported.mark(denied_response("upstream registry not allowed"));
     };
     if ping {
@@ -89,9 +96,12 @@ pub(crate) async fn handle(State(state): State<AppState>, req: Request) -> Respo
             );
             Source::Origin.mark(denied_response(reason))
         }
-        Err(UpstreamError::Transport) => {
-            warn!(upstream = proxy.upstream, "registry transport failed");
-            Source::Transport.mark(bad_gateway_response("upstream request failed".into()))
+        Err(UpstreamError::Transport(reason)) => {
+            warn!(
+                upstream = proxy.upstream,
+                reason, "registry transport failed"
+            );
+            Source::Transport.mark(bad_gateway_response(reason.into()))
         }
         Err(UpstreamError::Failed(message)) => {
             warn!(
@@ -107,7 +117,7 @@ pub(crate) async fn handle(State(state): State<AppState>, req: Request) -> Respo
 #[derive(Clone, Debug)]
 enum UpstreamError {
     Bridge(StatusCode, Option<u64>),
-    Transport,
+    Transport(&'static str),
     /// The request path or query is unsupported; answered with `400`.
     InvalidTarget,
     /// The configured upstream identity cannot access the resource; answered with `403`.
@@ -202,7 +212,7 @@ impl<'a> Proxy<'a> {
         self.fetch_direct(path, query)
             .await
             .map_err(|error| match error {
-                UpstreamError::Failed(_) => UpstreamError::Transport,
+                UpstreamError::Failed(_) => UpstreamError::Transport("invalid registry response"),
                 other => other,
             })
     }
@@ -278,7 +288,7 @@ impl<'a> Proxy<'a> {
         &self,
         url: Url,
         token: Option<&HeaderValue>,
-    ) -> reqwest::Result<reqwest::Response> {
+    ) -> Result<reqwest::Response, UpstreamError> {
         let mut headers = self.content_headers();
         if let Some(token) = token {
             headers.insert(AUTHORIZATION, token.clone());
@@ -299,13 +309,13 @@ impl<'a> Proxy<'a> {
         method: Method,
         url: Url,
         headers: HeaderMap,
-    ) -> reqwest::Result<reqwest::Response> {
+    ) -> Result<reqwest::Response, UpstreamError> {
         client
             .request(method, url)
             .headers(headers)
             .send()
             .await
-            .map_err(reqwest::Error::without_url)
+            .map_err(|err| UpstreamError::Transport(transport_reason(&err)))
     }
 
     fn registry_origin(&self) -> String {
@@ -315,6 +325,36 @@ impl<'a> Proxy<'a> {
     fn registry_url(&self, path: &str, query: Option<&str>) -> Result<Url, UpstreamError> {
         upstream_url(&self.registry_origin(), path, query)
     }
+}
+
+// Report typed causes only: arbitrary error chains can contain signed URLs.
+fn transport_reason(err: &reqwest::Error) -> &'static str {
+    use std::{error::Error, io};
+    if err.is_timeout() {
+        return "connection or read timeout";
+    }
+    if err.is_redirect() {
+        return "redirect rejected";
+    }
+    if !err.is_connect() {
+        return "HTTP transport failure";
+    }
+    let mut cause = err.source();
+    while let Some(error) = cause {
+        if let Some(inner) = error.downcast_ref::<io::Error>() {
+            match inner.kind() {
+                io::ErrorKind::InvalidData => return "TLS handshake failed",
+                io::ErrorKind::ConnectionRefused => return "connection refused",
+                io::ErrorKind::UnexpectedEof => return "connection closed during handshake",
+                _ => {
+                    cause = inner.get_ref().map(|e| e as &dyn Error);
+                    continue;
+                }
+            }
+        }
+        cause = error.source();
+    }
+    "DNS resolution or connection failed"
 }
 
 fn registry_ping(method: &Method) -> Response {

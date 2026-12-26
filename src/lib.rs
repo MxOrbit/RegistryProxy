@@ -210,7 +210,7 @@ async fn block_user_agent(State(state): State<AppState>, req: Request, next: Nex
         .iter()
         .any(|blocked| user_agent.contains(blocked.as_str()))
     {
-        return proxy::protocol::Source::Entry.mark(StatusCode::NOT_FOUND.into_response());
+        return proxy::protocol::Source::Request.mark(StatusCode::NOT_FOUND.into_response());
     }
     next.run(req).await
 }

@@ -10,6 +10,7 @@ from io import BytesIO
 from ipaddress import ip_address
 from pathlib import Path
 import re
+import socket
 import ssl
 import subprocess
 from tempfile import TemporaryDirectory
@@ -186,8 +187,11 @@ class Endpoint(ThreadingHTTPServer):
                 raise ValueError("expected a plain HTTP backend origin")
             self.backend = url.netloc
         self._default = _Rule() if backend else _Rule(404)
+        if ":" in fixture.bind:
+            self.address_family = socket.AF_INET6
         super().__init__((fixture.bind, port), _Handler)
-        self.address = f"{fixture.host}:{self.server_port}"
+        host = f"[{fixture.host}]" if ":" in fixture.host else fixture.host
+        self.address = f"{host}:{self.server_port}"
         self.url = ("https://" if tls else "http://") + self.address
 
     def block_tls(self):

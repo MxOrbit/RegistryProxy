@@ -1,6 +1,7 @@
 """Exercise one-hop provenance, loop handling and identity isolation over TLS."""
 
 import json
+import socket
 from time import monotonic
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -158,7 +159,55 @@ def origin_errors():
         print("PASS OCI error preserved, corrupt manifest failure scoped to registry")
 
 
+def canonical_peers():
+    with Lab() as lab, Fixture() as f, Fixture(bind="::1", extra_sans=["private.test"]) as v6:
+        source = v6.source("source")
+        source.add(CATALOG, b"allowed")
+        remote = lab.start(CACHE_MODE="none", TEST_CA=str(v6.ca), UPSTREAM="PrIvAtE.Test:443",
+                           TEST_RESOLVE=json.dumps({"private.test":source.address}),
+                           BLOCKED_UA="excluded", ROUTES=json.dumps({
+                               "v6":f"[0:0:0:0:0:0:0:1]:{source.server_port}"}))
+        peer = f.endpoint("A", remote.url)
+        backup = f.endpoint("B")
+        config = json.loads(groups(peer.address, backup.address))
+        config["groups"][0]["registries"] = ["private.test",source.address]
+        local = lab.start(CACHE_MODE="none", TEST_CA=str(f.ca), BRIDGE_CONFIG=json.dumps(config))
+        assert f.request(local, "/v2/")[0] == 200
+        assert f.request(local, CATALOG)[0] == 403
+        assert not f.trace
+        private = CATALOG+"?ns=PRIVATE.TEST:443"
+        assert f.request(local, private, headers={"User-Agent":"excluded"})[0] == 404
+        for ns in ["private.test", source.address]:
+            assert f.request(local, CATALOG+"?ns="+ns)[2] == b"allowed"
+        assert len(v6.trace) == 2 and backup.connections == 0
+        print("PASS :443, IPv6, unscoped ping and remote UA rejection; backup=0")
+
+
+def diagnostics():
+    with Lab() as lab, Fixture() as f, socket.socket() as unused:
+        unused.bind(("127.0.0.1",0))
+        endpoint = f.endpoint("wrong-certificate")
+        for address, reason in [
+            ("wrong.test", "TLS handshake failed"),
+            ("absent.invalid.", "DNS resolution or connection failed"),
+            (f"127.0.0.1:{unused.getsockname()[1]}", "connection refused"),
+        ]:
+            client = lab.start(CACHE_MODE="none", TEST_CA=str(f.ca), RUST_LOG="warn",
+                               TEST_RESOLVE=json.dumps({"wrong.test":endpoint.address}),
+                               BRIDGE_AUTH=json.dumps({"default":{"username":"peer","password":"hidden-sentinel"}}),
+                               BRIDGE_CONFIG=groups(address))
+            code, headers, body = f.request(client, CATALOG)
+            client.stop()
+            logs = client.log.read_text()
+            assert code == 502 and "bridge candidates exhausted" in logs and reason in logs, reason
+            for secret in ("hidden-sentinel",basic("peer","hidden-sentinel")):
+                assert secret not in logs + headers.as_string() and secret.encode() not in body
+            print("PASS diagnostics",reason)
+
+
 if __name__ == "__main__":
+    canonical_peers()
+    diagnostics()
     provenance()
     loops()
     isolation()

@@ -157,7 +157,11 @@ impl BridgeConfig {
         let duration = |key: &str, value: Option<String>| match value {
             None => Ok(Duration::from_secs(30)),
             Some(raw) => parse_duration(key, &raw)
-                .map_err(|_| format!("{name}.{key}: expected a positive duration such as 30s")),
+                .ok()
+                .filter(|duration| duration.as_secs() <= u64::from(u32::MAX))
+                .ok_or_else(|| {
+                    format!("{name}.{key}: expected a positive duration up to 4294967295s")
+                }),
         };
         let groups = config
             .groups
@@ -508,7 +512,16 @@ mod tests {
     #[test]
     fn rejects_invalid_durations_and_credentials_without_disclosing_secrets() {
         for field in ["retryBudget", "cooldown"] {
-            for value in ["", "0s", "-1m", "1.5s", "18446744073709551615d", "sentinel"] {
+            for value in [
+                "",
+                "0s",
+                "-1m",
+                "1.5s",
+                "4294967296s",
+                "49711d",
+                "18446744073709551615d",
+                "sentinel",
+            ] {
                 let mut settings: serde_json::Value = serde_json::from_str(LOCAL).unwrap();
                 settings[field] = json!(value);
                 let error = config(&[("BRIDGE_CONFIG", &settings.to_string())]).unwrap_err();
@@ -679,5 +692,25 @@ mod tests {
                 .is_err()
         );
         assert!(cfg.bridge_groups(DOCKER_HUB).next().is_none());
+        assert!(cfg.resolve_upstream(Some("ns=custom.test"), None).is_err());
+        assert_eq!(
+            cfg.resolve_target(Some("ns=custom.test"), None, true)
+                .unwrap(),
+            "Custom.TEST:443"
+        );
+        let legacy = config(&[("ROUTES", r#"{"mirror":"my_registry:5000"}"#)]).unwrap();
+        for peer in [true, false] {
+            assert_eq!(
+                legacy
+                    .resolve_target(Some("ns=MY_REGISTRY:5000"), None, peer)
+                    .unwrap(),
+                "my_registry:5000"
+            );
+            assert!(
+                legacy
+                    .resolve_target(Some("ns=other.test"), None, peer)
+                    .is_err()
+            );
+        }
     }
 }

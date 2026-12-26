@@ -8,7 +8,7 @@
       "description": "Positive duration such as 30s, 5m, 12h or 7d.",
       "type": "string",
       "$comment": "Double negation keeps the field path but suppresses Helm diagnostics that quote a rejected pattern input or property name.",
-      "not": { "not": { "pattern": "^0*[1-9][0-9]*[smhd]$" } }
+      "not": { "not": { "pattern": "^0*[1-9][0-9]{0,9}[smhd]$" } }
     },
     "bridgeHost": {
       "description": "HTTPS host with optional port. Bracket IPv6 literals.",

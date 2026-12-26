@@ -140,7 +140,10 @@ impl Bridge {
         let mut skip = None;
         let mut last = None;
         let mut unsupported_only = true;
-        let deadline = Instant::now() + self.budget;
+        let deadline = Instant::now()
+            .checked_add(self.budget)
+            .ok_or(UpstreamError::Bridge(StatusCode::GATEWAY_TIMEOUT, None))?;
+        let mut reason = "no eligible peer";
         let mut parameters = query.unwrap_or_default().to_owned();
         form_urlencoded::Serializer::new(&mut parameters)
             .append_pair("ns", &proxy.upstream)
@@ -181,12 +184,12 @@ impl Bridge {
                 Ok(Ok(response)) => response,
                 Ok(Err(UpstreamError::InvalidTarget)) => return Err(UpstreamError::InvalidTarget),
                 _ => {
-                    debug!(
-                        group,
-                        endpoint,
-                        timed_out = result.is_err(),
-                        "bridge transport failed"
-                    );
+                    reason = match result {
+                        Err(_) => "response header timeout",
+                        Ok(Err(UpstreamError::Transport(cause))) => cause,
+                        _ => "invalid peer request",
+                    };
+                    debug!(group, endpoint, reason, "bridge transport failed");
                     unsupported_only = false;
                     // The connection timeout is shorter than the header deadline.
                     // A peer waiting on a slow registry must not lose other routes.
@@ -211,8 +214,14 @@ impl Bridge {
                     }
                     return Ok(self.selected(response, route));
                 }
-                Action::Endpoint => self.health.lock().unwrap().cool(route, true),
-                Action::Transport => self.health.lock().unwrap().cool(route, false),
+                Action::Endpoint => {
+                    reason = "peer unavailable or invalid response";
+                    self.health.lock().unwrap().cool(route, true);
+                }
+                Action::Transport => {
+                    reason = "remote origin transport failed";
+                    self.health.lock().unwrap().cool(route, false);
+                }
                 Action::RetryOrigin => {
                     let delay = if status == StatusCode::TOO_MANY_REQUESTS {
                         retry_after(response.headers(), SystemTime::now())
@@ -252,6 +261,12 @@ impl Bridge {
         let status = if unsupported_only && !tried.is_empty() {
             StatusCode::FORBIDDEN
         } else {
+            warn!(
+                registry = proxy.upstream,
+                attempts = tried.len(),
+                reason,
+                "bridge candidates exhausted"
+            );
             StatusCode::BAD_GATEWAY
         };
         Err(UpstreamError::Bridge(status, None))
@@ -270,9 +285,9 @@ impl Bridge {
         if let Some(auth) = &peer.authorization {
             headers.insert(AUTHORIZATION, auth.clone());
         }
-        Ok(proxy
+        proxy
             .send(&self.client, proxy.method.clone(), url, headers)
-            .await?)
+            .await
     }
 
     fn selected(&self, response: reqwest::Response, route: &Route) -> Content {
@@ -289,10 +304,15 @@ impl Bridge {
         // Observe the transport itself, including reads by admitted cache fills.
         // Dropping a downstream body never runs this error handler.
         let stream = response.bytes_stream().inspect(move |item| {
-            if item.is_err() {
+            if let Err(error) = item {
                 warn!(
                     endpoint = route.endpoint,
                     registry = route.registry,
+                    reason = if error.is_timeout() {
+                        "read timeout"
+                    } else {
+                        "incomplete body"
+                    },
                     "bridge body interrupted"
                 );
                 health.lock().unwrap().cool(&route, false);

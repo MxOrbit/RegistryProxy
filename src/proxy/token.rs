@@ -429,9 +429,7 @@ impl Proxy<'_> {
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => UpstreamError::AccessDenied(
                     "upstream token service rejected configured credentials",
                 ),
-                status => {
-                    UpstreamError::Failed(format!("upstream token service returned {status}"))
-                }
+                _ => UpstreamError::Transport("upstream token service unavailable"),
             });
         }
         if !self.hub && !success {
@@ -441,12 +439,13 @@ impl Proxy<'_> {
         let body = response
             .bytes()
             .await
-            .map_err(reqwest::Error::without_url)?;
-        let json = serde_json::from_slice(&body)?;
+            .map_err(|_| UpstreamError::Transport("token response read failed"))?;
+        let json = serde_json::from_slice(&body)
+            .map_err(|_| UpstreamError::Transport("invalid token response"))?;
         let header = bearer_from_json(&json).filter(|_| success);
         if credential.is_some() && header.is_none() {
-            return Err(UpstreamError::Failed(
-                "upstream token service returned no usable token".into(),
+            return Err(UpstreamError::Transport(
+                "upstream token service returned no usable token",
             ));
         }
         Ok(header.map(|header| {

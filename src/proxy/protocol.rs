@@ -1,7 +1,7 @@
 //! One-hop provenance. The request marker grants no permissions.
 use axum::{
     extract::{Request, State},
-    http::HeaderValue,
+    http::{HeaderMap, HeaderValue},
     middleware::Next,
     response::Response,
 };
@@ -39,10 +39,12 @@ impl Source {
     }
 }
 
+pub(super) fn is_peer(headers: &HeaderMap) -> bool {
+    headers.get(HOP).is_some_and(|value| value == "1") && headers.get_all(HOP).iter().count() == 1
+}
+
 pub(crate) async fn classify(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let peer = req.headers().get(HOP).is_some_and(|value| value == "1")
-        && req.headers().get_all(HOP).iter().count() == 1
-        && state.config.bridge.is_none();
+    let peer = is_peer(req.headers()) && state.config.bridge.is_none();
     let mut response = next.run(req).await;
     response.headers_mut().remove(HOP);
     response.headers_mut().remove(RESULT);

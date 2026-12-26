@@ -129,7 +129,7 @@ impl Proxy<'_> {
                     debug!(digest = key.hex, "cache join");
                     cache::follow(progress)
                         .await
-                        .map_err(|_| UpstreamError::Transport)?
+                        .map_err(|_| UpstreamError::Transport("blob integrity check failed"))?
                 }
             };
             match next {
@@ -173,7 +173,7 @@ impl Proxy<'_> {
                 match filler
                     .start(length, upstream)
                     .await
-                    .map_err(|_| UpstreamError::Transport)?
+                    .map_err(|_| UpstreamError::Transport("invalid empty blob"))?
                 {
                     Ok(source) => self.hit(&key, source, None),
                     Err(upstream) => self.client_response(status, headers, upstream),
@@ -295,7 +295,7 @@ impl Proxy<'_> {
         if let (Some(expected), Some(actual)) = (&requested, &advertised)
             && expected != actual
         {
-            return Err(UpstreamError::Transport);
+            return Err(UpstreamError::Transport("conflicting manifest digest"));
         }
         let Some(key) = requested.or(advertised) else {
             return Ok(self.client_response(status, headers, upstream));
@@ -310,7 +310,7 @@ impl Proxy<'_> {
         while let Some(chunk) = upstream
             .chunk()
             .await
-            .map_err(|_| UpstreamError::Transport)?
+            .map_err(|_| UpstreamError::Transport("manifest read failed"))?
         {
             if chunk.len() > MAX_MANIFEST - buffer.bytes.len() {
                 let prefix = futures_util::stream::iter([Ok(Bytes::from_owner(buffer)), Ok(chunk)]);
@@ -327,7 +327,7 @@ impl Proxy<'_> {
         if length.is_some_and(|len| len != body.len() as u64)
             || cache::hex(digest::digest(&digest::SHA256, &body).as_ref()) != key.hex
         {
-            return Err(UpstreamError::Transport);
+            return Err(UpstreamError::Transport("manifest integrity check failed"));
         }
         cache.store_manifest(key, content_type.to_owned(), body.clone());
         Ok(self.respond(status, headers, Body::from(body)))

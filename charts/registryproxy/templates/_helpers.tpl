@@ -89,6 +89,13 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{- end -}}
 {{- $hasAuth := or .Values.existingSecret (hasKey $inputs "BRIDGE_AUTH") -}}
 {{- with .Values.bridge -}}
+  {{- $units := dict "s" 1 "m" 60 "h" 3600 "d" 86400 -}}
+  {{- range $key, $value := pick . "retryBudget" "cooldown" -}}
+    {{- $seconds := mul (atoi (regexFind "^[0-9]+" $value)) (get $units (regexFind "[smhd]$" $value)) -}}
+    {{- if gt $seconds 4294967295 -}}
+      {{- fail (printf "bridge.%s exceeds 4294967295 seconds" $key) -}}
+    {{- end -}}
+  {{- end -}}
   {{- range $i, $group := .groups -}}
     {{- range $j, $registry := $group.registries -}}
       {{- include "registryproxy.validateBridgePort" (list (printf "bridge.groups[%d].registries[%d]" $i $j) $registry) -}}

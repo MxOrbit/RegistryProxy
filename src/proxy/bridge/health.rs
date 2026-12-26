@@ -116,8 +116,9 @@ impl Health {
 
     pub fn cool(&mut self, route: &Route, endpoint_wide: bool) {
         self.version += 1;
+        let now = Instant::now();
         let failure = Failure {
-            until: Instant::now() + self.cooldown,
+            until: now.checked_add(self.cooldown).unwrap_or(now),
             version: self.version,
         };
         if endpoint_wide {
