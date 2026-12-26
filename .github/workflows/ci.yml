@@ -33,6 +33,34 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      - name: Check integration targets
+        run: cargo clippy --all-targets --features ha-integration --locked -- -D warnings
+
+      - name: Install integration tools
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ha"
+          "$RUNNER_TEMP/ha/bin/pip" install 'psycopg[binary]==3.3.11' 'boto3==1.45.8'
+          curl -fsSL --retry 3 -o crane.tar.gz https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+          echo '0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  crane.tar.gz' | sha256sum -c -
+          tar -xzf crane.tar.gz -C "$RUNNER_TEMP/ha/bin" crane
+          echo "$RUNNER_TEMP/ha/bin" >> "$GITHUB_PATH"
+
+      - name: PostgreSQL, transaction pooling, S3 and multi-process pulls
+        timeout-minutes: 20
+        run: bash tests/ha/services.sh bash tests/ha/run.sh
+
+      - name: Check chart modes
+        run: |
+          chart=charts/registryproxy
+          check_chart() {
+            helm lint "$chart" --strict "$@"
+            helm template registryproxy "$chart" "$@" > /dev/null
+          }
+          check_chart
+          check_chart --set cache.mode=local --set cache.local.existingClaim=registry-cache
+          check_chart --set cache.mode=ha --set existingSecret=registryproxy-credentials \
+            --set cache.ha.bucket=registry-cache --set cache.ha.region=us-east-1 --set networkPolicy.enabled=true
+
   docker:
     name: Docker Build
     runs-on: ubuntu-latest

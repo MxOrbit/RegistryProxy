@@ -187,7 +187,7 @@ def dependency_failures():
         with Gate(database.hostname, database.port) as gate:
             gate.cut()
             dsn = database._replace(netloc=f"user:{marker}@127.0.0.1:{gate.port}").geturl()
-            proxy = lab.start(DATABASE_URL=dsn, RUST_LOG="warn")
+            proxy = lab.start(wait_for_schema=False, DATABASE_URL=dsn, RUST_LOG="warn")
             probes(proxy)
             blob = Blob(lab, "T62 PG unavailable")
             lab.registry.add(blob.path, blob.body, blob.headers)

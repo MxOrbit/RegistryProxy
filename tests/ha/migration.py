@@ -32,6 +32,12 @@ def _backend(connection):
 
 def _check_pool(url):
     options = dict(autocommit=True, connect_timeout=5, prepare_threshold=None)
+    admin = urlsplit(url)._replace(path="/pgbouncer").geturl()
+    with psycopg.connect(admin, **options) as connection:
+        settings = {row[0]: row[1] for row in connection.execute("SHOW CONFIG")}
+        if settings.get("pool_mode") != "transaction" or settings.get("max_prepared_statements") != "0":
+            raise AssertionError("expected transaction pooling with prepared statements disabled")
+        print("F10 pool_mode=transaction max_prepared_statements=0", flush=True)
     with psycopg.connect(url, **options) as client, psycopg.connect(url, **options) as other:
         with client.transaction():
             previous = _backend(client)
@@ -149,7 +155,7 @@ def _run(pooled):
             credentials, separator, host = address.netloc.rpartition("@")
             url = address._replace(netloc=f"{credentials}{separator}127.0.0.1:{gate.port}").geturl()
             gate.cut()
-            processes = [lab.start(DATABASE_URL=url) for index in range(10)]
+            processes = [lab.start(wait_for_schema=False, DATABASE_URL=url) for index in range(10)]
             pids = {process.pid for process in processes}
             if len(pids) != 10:
                 raise AssertionError("expected ten independent registryproxy processes")

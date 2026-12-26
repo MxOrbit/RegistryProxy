@@ -94,7 +94,7 @@ class Lab:
     def db(self, sql, params=()):
         return _execute(self.direct_url, sql, params)
 
-    def start(self, **env):
+    def start(self, *, wait_for_schema=True, **env):
         directory = self._root / uuid4().hex
         directory.mkdir()
         config = dict(
@@ -109,7 +109,14 @@ class Lab:
         config.update(env)
         process = Process(directory, config)
         self._stack.callback(process.stop)
-        return process.restart()
+        process.restart()
+        if wait_for_schema and config["CACHE_MODE"] == "ha":
+            deadline = time.monotonic() + 10
+            while not self.db("SELECT to_regclass('registryproxy.download_leases') IS NOT NULL")[0][0]:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("shared cache schema did not initialize")
+                time.sleep(0.05)
+        return process
 
 
 class Process:

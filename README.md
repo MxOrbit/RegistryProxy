@@ -342,5 +342,11 @@ server {
 
 ```bash
 cargo run
-cargo test
+cargo test --locked
+```
+
+完整的 HA 测试在 Linux 上运行，需要 Docker、Python 3.11+（`psycopg[binary]` 和 `boto3`）、`openssl`、`psql`、AWS CLI 和 `crane`。以下命令会启动临时 PostgreSQL、PgBouncer 和 Garage，结束时自动清理容器及网络。
+
+```bash
+bash tests/ha/services.sh bash tests/ha/run.sh
 ```
