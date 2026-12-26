@@ -17,6 +17,9 @@ jobs:
     name: Publish Docker image
     needs: validate
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
 
     steps:
       - name: Checkout
@@ -51,11 +54,20 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: mmx233/registry-proxy
+          images: |
+            mmx233/registry-proxy
+            ghcr.io/${{ github.repository }}
           tags: |
             type=raw,value=${{ github.ref_name }}
             type=raw,value=latest,enable=${{ steps.version.outputs.latest }}
