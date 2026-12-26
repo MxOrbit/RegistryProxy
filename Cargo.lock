@@ -1816,6 +1816,7 @@ dependencies = [
  "chrono",
  "form_urlencoded",
  "futures-util",
+ "httpdate",
  "libc",
  "lru",
  "reqwest",

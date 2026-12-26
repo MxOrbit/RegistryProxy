@@ -8,7 +8,7 @@ mod bridge;
 mod ha;
 mod upstream_auth;
 
-pub(crate) use bridge::{BridgeConfig, BridgeGroup};
+pub(crate) use bridge::{BridgeConfig, BridgeEndpoint, BridgeGroup};
 pub use ha::HaConfig;
 use upstream_auth::UpstreamAuth;
 pub(crate) use upstream_auth::UpstreamCredential;

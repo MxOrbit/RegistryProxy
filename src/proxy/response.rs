@@ -110,7 +110,7 @@ fn redirect_target(response: &reqwest::Response) -> Result<Option<Url>, Upstream
     Ok(Some(response.url().join(location)?))
 }
 
-fn filtered_headers(source: &HeaderMap) -> HeaderMap {
+pub(super) fn filtered_headers(source: &HeaderMap) -> HeaderMap {
     let mut headers = HeaderMap::with_capacity(source.len());
     for (name, value) in source {
         if !DROPPED_HEADERS.contains(&name.as_str()) {

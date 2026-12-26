@@ -38,6 +38,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     /// Upstream client that never follows redirects.
     pub client: reqwest::Client,
+    bridge: Option<Arc<proxy::Bridge>>,
     /// Upstream client that follows up to 10 redirects, used for blob downloads.
     pub follow_client: reqwest::Client,
     /// Token exchange only follows redirects within the original sign-in origin.
@@ -50,13 +51,13 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Builds the upstream clients and, when `CACHE_DIR` is set, prepares the cache
+    /// Builds the upstream clients and, when caching is enabled, prepares the cache
     /// directory and starts its collection task. Must be called inside a Tokio runtime.
     pub fn new(config: Config) -> Result<Self, String> {
         Self::with_client_options(config, |builder| builder)
     }
 
-    /// Like [`AppState::new`], with a hook to adjust both upstream clients
+    /// Like [`AppState::new`], with a hook to adjust the upstream clients
     /// (integration tests use it to resolve registry hostnames to mock servers).
     pub fn with_client_options(
         config: Config,
@@ -67,6 +68,14 @@ impl AppState {
                 .and_then(|builder| customize(builder.redirect(policy)).build())
                 .map_err(|err| format!("failed to build upstream HTTP client: {err}"))
         };
+        let bridge = config
+            .bridge
+            .as_ref()
+            .map(|settings| {
+                proxy::Bridge::new(settings, customize(http_client_builder()?)).map(Arc::new)
+            })
+            .transpose()
+            .map_err(|_| "failed to build bridge HTTP client")?;
         let client = build(reqwest::redirect::Policy::none())?;
         let follow_client = build(reqwest::redirect::Policy::limited(10))?;
         let token_client = if config.has_upstream_auth() {
@@ -80,6 +89,7 @@ impl AppState {
         };
         let cache = config.cache.as_ref().map(Cache::open).transpose()?;
         Ok(AppState {
+            bridge,
             drain_started: Arc::default(),
             config: Arc::new(config),
             client,

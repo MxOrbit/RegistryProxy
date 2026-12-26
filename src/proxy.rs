@@ -1,3 +1,5 @@
+mod bridge;
+pub(crate) use bridge::Bridge;
 mod cached;
 pub(crate) use cached::object_headers;
 mod pagination;
@@ -79,6 +81,7 @@ pub(crate) async fn handle(State(state): State<AppState>, req: Request) -> Respo
     match result {
         Ok(response) => Source::Origin.mark(response),
         Err(UpstreamError::InvalidTarget) => invalid_target_response(),
+        Err(UpstreamError::Bridge(status, retry)) => bridge::error_response(status, retry),
         Err(UpstreamError::AccessDenied(reason)) => {
             warn!(
                 upstream = proxy.upstream,
@@ -103,6 +106,7 @@ pub(crate) async fn handle(State(state): State<AppState>, req: Request) -> Respo
 
 #[derive(Clone, Debug)]
 enum UpstreamError {
+    Bridge(StatusCode, Option<u64>),
     Transport,
     /// The request path or query is unsupported; answered with `400`.
     InvalidTarget,
@@ -192,8 +196,8 @@ impl<'a> Proxy<'a> {
         path: &str,
         query: Option<&str>,
     ) -> Result<(StatusCode, HeaderMap, reqwest::Response), UpstreamError> {
-        if self.state.config.bridge.is_some() {
-            return Err(UpstreamError::Failed("bridge unavailable".into()));
+        if let Some(bridge) = &self.state.bridge {
+            return bridge.fetch(self, path, query).await;
         }
         self.fetch_direct(path, query)
             .await
