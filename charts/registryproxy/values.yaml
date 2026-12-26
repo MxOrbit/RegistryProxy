@@ -7,6 +7,34 @@ image:
 podLabels: {}
 extraEnv: []
 existingSecret: ""
+
+# Omit bridge for direct upstream access. For two streaming replicas, set
+# replicaCount: 2 and keep cache.mode: none. Order determines failover.
+# bridge:
+#   retryBudget: 30s
+#   cooldown: 30s
+#   groups:
+#     - endpoints:
+#         - address: proxy-a.example.com
+#         - address: proxy-b.example.com
+#     - registries: [docker.io, ghcr.io]
+#       endpoints:
+#         - address: proxy-c.example.com:8443
+#           authRef: overseas
+#     - registries: ["*"]
+#       endpoints:
+#         - address: proxy-d.example.com
+#
+# Supply BRIDGE_AUTH JSON via existingSecret or the following extraEnv entry.
+# Omitted authRef selects "default" when present, otherwise anonymous access.
+# Keep each BRIDGE_* input in one place, including keys imported by envFrom.
+# extraEnv:
+#   - name: BRIDGE_AUTH
+#     valueFrom:
+#       secretKeyRef:
+#         name: registryproxy-credentials
+#         key: BRIDGE_AUTH
+
 service:
   port: 3000
 networkPolicy:

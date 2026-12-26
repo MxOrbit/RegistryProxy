@@ -6,9 +6,7 @@
   {{- fail "cache.ha.internalPort must differ from service.port" -}}
 {{- end -}}
 {{- with .Values.existingSecret -}}
-  {{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" .) -}}
-    {{- fail "existingSecret must be a Kubernetes Secret name" -}}
-  {{- end -}}
+  {{- include "registryproxy.validateSecretName" (list "existingSecret" .) -}}
 {{- end -}}
 {{- if $ha -}}
   {{- with .Values.cache.ha.endpoint -}}
@@ -26,6 +24,7 @@
     {{- fail (printf "use existingSecret or a secretKeyRef for %s" .name) -}}
   {{- end -}}
 {{- end -}}
+{{- include "registryproxy.validateBridge" . -}}
 apiVersion: apps/v1
 kind: {{ ternary "StatefulSet" "Deployment" $ha }}
 metadata:
@@ -91,6 +90,10 @@ spec:
               value: {{ .Values.service.port | quote }}
             - name: CACHE_MODE
               value: {{ $mode | quote }}
+            {{- with .Values.bridge }}
+            - name: BRIDGE_CONFIG
+              value: {{ . | mustToJson | quote }}
+            {{- end }}
             {{- if or $local $ha }}
             - name: CACHE_DIR
               value: /cache

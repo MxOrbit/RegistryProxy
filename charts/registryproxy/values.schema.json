@@ -3,7 +3,54 @@
   "type": "object",
   "required": ["cache", "image", "service", "networkPolicy"],
   "definitions": {
-    "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "bridgeDuration": {
+      "description": "Positive duration such as 30s, 5m, 12h or 7d.",
+      "type": "string",
+      "$comment": "Double negation keeps the field path but suppresses Helm diagnostics that quote a rejected pattern input or property name.",
+      "not": { "not": { "pattern": "^0*[1-9][0-9]*[smhd]$" } }
+    },
+    "bridgeHost": {
+      "description": "HTTPS host with optional port. Bracket IPv6 literals.",
+      "type": "string",
+      "not": {
+        "not": {
+          "pattern": "^([a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*\\.?|\\[[0-9a-fA-F.]*:[0-9a-fA-F:.]*:[0-9a-fA-F:.]*\\])(:0*[1-9][0-9]{0,4})?$"
+        }
+      }
+    },
+    "bridgeEndpoint": {
+      "type": "object",
+      "required": ["address"],
+      "not": { "not": { "propertyNames": { "enum": ["address", "authRef"] } } },
+      "properties": {
+        "address": { "$ref": "#/definitions/bridgeHost" },
+        "authRef": {
+          "type": "string",
+          "minLength": 1,
+          "not": { "pattern": "^\\s*$|[\u0000-\u001f\u007f-\u009f]|\\$\\(" }
+        }
+      }
+    },
+    "bridgeGroup": {
+      "type": "object",
+      "required": ["endpoints"],
+      "not": { "not": { "propertyNames": { "enum": ["registries", "endpoints"] } } },
+      "properties": {
+        "registries": {
+          "type": "array",
+          "minItems": 1,
+          "if": { "contains": { "const": "*" } },
+          "then": { "maxItems": 1 },
+          "else": { "items": { "$ref": "#/definitions/bridgeHost" } }
+        },
+        "endpoints": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/bridgeEndpoint" }
+        }
+      }
+    }
   },
   "properties": {
     "replicaCount": {
@@ -21,6 +68,21 @@
       }
     },
     "podLabels": { "type": "object", "additionalProperties": { "type": "string" } },
+    "bridge": {
+      "description": "Ordered failover groups. Omit for direct upstream access.",
+      "type": "object",
+      "required": ["groups"],
+      "not": { "not": { "propertyNames": { "enum": ["groups", "retryBudget", "cooldown"] } } },
+      "properties": {
+        "retryBudget": { "$ref": "#/definitions/bridgeDuration" },
+        "cooldown": { "$ref": "#/definitions/bridgeDuration" },
+        "groups": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/bridgeGroup" }
+        }
+      }
+    },
     "extraEnv": {
       "type": "array",
       "items": {
@@ -34,7 +96,7 @@
       }
     },
     "existingSecret": {
-      "description": "Secret imported via envFrom. HA requires DATABASE_URL and may use AWS credentials from this Secret.",
+      "description": "Secret imported via envFrom. May supply BRIDGE_AUTH. HA requires DATABASE_URL and may use AWS credentials from this Secret.",
       "type": "string"
     },
     "service": {
