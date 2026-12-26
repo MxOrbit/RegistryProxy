@@ -10,6 +10,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 pub async fn serve(config: Config) -> ExitCode {
+    serve_with_client_options(config, |builder| builder).await
+}
+
+pub async fn serve_with_client_options(
+    config: Config,
+    customize: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+) -> ExitCode {
     let port = config.port;
     let mode = config.mode;
     let auth = config.auth.as_str();
@@ -21,7 +28,7 @@ pub async fn serve(config: Config) -> ExitCode {
     let upstream = config.upstream.clone();
     let cache_dir = config.cache.as_ref().map(|cache| cache.dir.clone());
 
-    let state = match AppState::new(config) {
+    let state = match AppState::with_client_options(config, customize) {
         Ok(state) => state,
         Err(err) => {
             error!("{err}");

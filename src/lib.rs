@@ -26,6 +26,8 @@ mod server;
 #[cfg(feature = "ha-integration")]
 pub use cache::ha::configure_lab;
 pub use server::serve;
+#[cfg(feature = "ha-integration")]
+pub use server::serve_with_client_options;
 
 use cache::Cache;
 use config::AuthMode;
