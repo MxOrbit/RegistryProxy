@@ -13,7 +13,7 @@ const SQL_RESERVE: Duration = Duration::from_millis(100);
 
 pub(super) struct Maintenance {
     db: Db,
-    owner: Uuid,
+    pub(super) owner: Uuid,
     deadline: Mutex<Instant>,
 }
 

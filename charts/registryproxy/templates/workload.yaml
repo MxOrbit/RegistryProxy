@@ -1,0 +1,142 @@
+{{- $mode := .Values.cache.mode -}}
+{{- $ha := eq $mode "ha" -}}
+{{- $local := eq $mode "local" -}}
+{{- $replicas := .Values.replicaCount | default (ternary 2 1 $ha) -}}
+{{- if and $ha (eq (int .Values.service.port) (int .Values.cache.ha.internalPort)) -}}
+  {{- fail "cache.ha.internalPort must differ from service.port" -}}
+{{- end -}}
+{{- with .Values.existingSecret -}}
+  {{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" .) -}}
+    {{- fail "existingSecret must be a Kubernetes Secret name" -}}
+  {{- end -}}
+{{- end -}}
+{{- if $ha -}}
+  {{- with .Values.cache.ha.endpoint -}}
+    {{- if not (regexMatch "^https?://[^/@?#[:space:]]+/?$" .) -}}
+      {{- fail "cache.ha.endpoint must be an HTTP(S) origin without credentials" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $reserved := list "CACHE_MODE" "CACHE_DIR" "PORT" "POD_NAME" "ADVERTISE_ADDR" "INTERNAL_PORT" "S3_BUCKET" "S3_REGION" "S3_PREFIX" "S3_ENDPOINT" "S3_PATH_STYLE" -}}
+{{- range .Values.extraEnv -}}
+  {{- if has .name $reserved -}}
+    {{- fail (printf "extraEnv cannot override chart-managed %s" .name) -}}
+  {{- end -}}
+  {{- if and (has .name (list "DATABASE_URL" "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" "AWS_SESSION_TOKEN")) (hasKey . "value") -}}
+    {{- fail (printf "use existingSecret or a secretKeyRef for %s" .name) -}}
+  {{- end -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: {{ ternary "StatefulSet" "Deployment" $ha }}
+metadata:
+  name: {{ include "registryproxy.fullname" . }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "registryproxy.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $replicas }}
+  {{- if $ha }}
+  serviceName: {{ include "registryproxy.headless" . }}
+  {{- else if $local }}
+  strategy:
+    type: Recreate
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "registryproxy.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- merge (include "registryproxy.selectorLabels" . | fromYaml) .Values.podLabels | toYaml | nindent 8 }}
+    spec:
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        {{- if or $local $ha }}
+        fsGroup: 65532
+        {{- end }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: {{ .Chart.Name }}
+          image: {{ printf "%s:%s" .Values.image.repository (toString .Values.image.tag) | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.port }}
+            {{- if $ha }}
+            - name: internal
+              containerPort: {{ .Values.cache.ha.internalPort }}
+            {{- end }}
+          {{- with .Values.existingSecret }}
+          envFrom:
+            - secretRef:
+                name: {{ . | quote }}
+          {{- end }}
+          env:
+            - name: PORT
+              value: {{ .Values.service.port | quote }}
+            - name: CACHE_MODE
+              value: {{ $mode | quote }}
+            {{- if or $local $ha }}
+            - name: CACHE_DIR
+              value: /cache
+            {{- end }}
+            {{- if $ha }}
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: INTERNAL_PORT
+              value: {{ .Values.cache.ha.internalPort | quote }}
+            - name: ADVERTISE_ADDR
+              value: "http://$(POD_NAME).{{ include "registryproxy.headless" . }}:{{ .Values.cache.ha.internalPort }}"
+            - name: S3_BUCKET
+              value: {{ .Values.cache.ha.bucket | quote }}
+            - name: S3_REGION
+              value: {{ .Values.cache.ha.region | quote }}
+            {{- with .Values.cache.ha.endpoint }}
+            - name: S3_ENDPOINT
+              value: {{ . | quote }}
+            {{- end }}
+            - name: S3_PATH_STYLE
+              value: {{ .Values.cache.ha.pathStyle | quote }}
+            - name: S3_PREFIX
+              value: {{ .Values.cache.ha.prefix | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 1
+          {{- if or $local $ha }}
+          volumeMounts:
+            - name: cache
+              mountPath: /cache
+      volumes:
+        - name: cache
+          {{- if $local }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.cache.local.existingClaim | quote }}
+          {{- else if .Values.cache.ha.sizeLimit }}
+          emptyDir:
+            sizeLimit: {{ .Values.cache.ha.sizeLimit | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+          {{- end }}

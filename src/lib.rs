@@ -9,6 +9,8 @@ use axum::{
     routing::get,
 };
 
+use tokio_util::task::TaskTracker;
+
 mod auth;
 mod cache;
 pub mod config;
@@ -35,6 +37,7 @@ pub struct AppState {
     token_client: reqwest::Client,
     basic_auth: Option<Arc<[u8]>>,
     cache: Option<Arc<Cache>>,
+    tasks: TaskTracker,
     tokens: Arc<proxy::TokenCache>,
 }
 
@@ -74,6 +77,10 @@ impl AppState {
             follow_client,
             token_client,
             basic_auth,
+            tasks: cache
+                .as_ref()
+                .map(|cache| cache.tasks.clone())
+                .unwrap_or_default(),
             cache,
             tokens: Arc::new(proxy::TokenCache::default()),
         })
@@ -119,11 +126,29 @@ pub fn router(state: AppState) -> Router {
         .fallback(proxy::handle)
         .layer(from_fn_with_state(state.clone(), block_user_agent))
         .layer(from_fn_with_state(state.clone(), auth::basic_auth))
-        .with_state(state);
+        .layer(from_fn_with_state(state.clone(), admit))
+        .with_state(state.clone());
 
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .with_state(state)
         .fallback_service(proxied)
+}
+
+async fn readyz(State(state): State<AppState>) -> StatusCode {
+    if state.tasks.is_closed() {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    }
+}
+
+async fn admit(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if state.tasks.is_closed() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    next.run(req).await
 }
 
 async fn healthz() -> &'static str {

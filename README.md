@@ -6,7 +6,19 @@
 
 ## 快速开始
 
+同一个镜像通过 `MODE` 选择上游路由，通过 `CACHE_MODE` 选择缓存方式。
+
+| `CACHE_MODE` | 适用场景 | 存储要求 |
+|---|---|---|
+| `none` | 直接代理，可运行多个副本 | 无需存储，忽略 `CACHE_DIR` |
+| `local` | 单实例，挂载持久卷可复用缓存 | 一个实例独占一个目录 |
+| `ha` | 多副本共享已完成的缓存，建议至少两个副本 | 共用 PostgreSQL 和 S3，每个副本独占临时目录 |
+
+省略 `CACHE_MODE` 时，设置了非空 `CACHE_DIR` 就使用 `local`，否则使用 `none`。只有 `ha` 会连接 PostgreSQL、S3 并监听内部端口。
+
 ### Docker Run
+
+以下示例直接代理 Docker Hub。本地缓存和双副本启动示例见[本地目录](#本地目录)和 [HA 配置](#ha-配置)。
 
 ```bash
 docker run -d \
@@ -14,6 +26,7 @@ docker run -d \
   --restart unless-stopped \
   -p 3000:3000 \
   -e MODE=single \
+  -e CACHE_MODE=none \
   -e UPSTREAM=registry-1.docker.io \
   mmx233/registry-proxy:latest
 ```
@@ -45,7 +58,7 @@ docker run -d -p 3000:3000 registry-proxy
 | `CACHE_DIR` | - | local 持久目录或 ha 独占临时目录。未指定 CACHE_MODE 时，设置此项即启用 local |
 | `CACHE_TEMP_MAX_SIZE` | - | 同时下载的临时文件预留上限，如 `10Gi` |
 | `CACHE_TEMP_MIN_FREE` | - | 接纳下载后磁盘至少保留的可用空间，如 `2Gi` |
-| `CACHE_GC_THRESHOLD` | -                | 按容量回收的水位，如 `90%:95%`、`80Gi:100Gi`    |
+| `CACHE_GC_THRESHOLD` | -                | 按容量回收的低、高水位，如 `80Gi:100Gi`，仅 local 支持 `90%:95%` |
 | `CACHE_TTL`  | -                        | 按时间回收，对象最后一次访问后保留多久，如 `7d`      |
 | `CACHE_GC_INTERVAL` | `5m`              | 回收检查间隔                                |
 | `RUST_LOG`   | `info`                   | 日志级别，如 `debug`、`warn`                  |
@@ -129,22 +142,25 @@ registry 键使用 `host[:port]`，按规范化后的主机名和 HTTPS 端口�
 
 按摘要请求已完成的对象时，代理可以响应 GET、HEAD 和单段字节范围，Manifest 还需匹配客户端的 `Accept`。越界范围返回 416。未命中的 HEAD、Range 请求，以及多段范围和条件请求均转发上游。同一 Blob 的并发冷请求共享一次下载，晚加入的客户端可立即从头读取。
 
-缓存按类型和 digest 在上游和客户端之间共享，缓存命中时会跳过上游鉴权。使用 local 时，撤销凭据或缩小账号权限后，请停止代理，清空 `CACHE_DIR/sha256/` 和 `CACHE_DIR/manifests/sha256/`，再重启代理，避免先前缓存的内容继续被访问。
+**共享缓存的客户端必须属于同一信任域。** 缓存只按类型和 digest 区分对象。能访问代理的客户端只要知道摘要，就可能跨仓库、跨上游读取已缓存的内容，命中时会跳过上游鉴权。权限边界不同的客户端应使用独立的代理入口和缓存存储。缩小权限时请按[撤权](#撤权)步骤处理。
+
+每进程最多同时填充 128 个 Blob，达到上限后仍可加入已有下载，其他请求直接透传。已接纳的下载在所有客户端断开后仍会完成。代理在校验长度和摘要后才交付最后一个字节，校验失败时客户端需要重试。
+
+`CACHE_TEMP_MAX_SIZE` 限制每个实例同时预留的临时空间，`CACHE_TEMP_MIN_FREE` 要求扣除尚未写入的预留量后仍有足够的磁盘空间。两项可独立设置，省略时跳过对应检查。Blob 按声明长度预留，超限或长度未知时直接透传，空间恢复后新请求自动参与缓存。
+
+### 本地目录
 
 ```bash
 docker run -d \
   --name registry-proxy \
   -p 3000:3000 \
   -v registry-cache:/cache \
+  -e CACHE_MODE=local \
   -e CACHE_DIR=/cache \
   -e CACHE_GC_THRESHOLD=80%:85% \
   -e CACHE_TTL=30d \
   mmx233/registry-proxy:latest
 ```
-
-每进程最多同时填充 128 个 Blob，达到上限后仍可加入已有下载，其他请求直接透传。已接纳的下载在所有客户端断开后仍会完成。代理在校验长度和摘要后才交付最后一个字节，校验失败时客户端需要重试。两个临时空间限制可独立设置，按声明长度预留，同时扣除尚未写入的预留量。超限或长度未知的请求直接透传，空间恢复后新请求自动参与缓存。
-
-### 本地目录
 
 两种回收可以单独或同时开启，都不开启时缓存不会自动清理：
 
@@ -157,37 +173,141 @@ docker run -d \
 
 - 一个缓存目录只能给一个实例使用，启动时会清空其中的 `tmp/`。在 Kubernetes 中用 PVC 时，请使用 `Recreate` 部署策略，并设置 `fsGroup: 65532`，让容器用户可以写入。
 - 容器以 `65532:65532` 运行。上面的命名卷会继承镜像中 `/cache` 的属主，可以直接使用；改用 bind mount 时，宿主机目录需要对该用户可写。
-- `CACHE_DIR` 下的 `sha256/`、`manifests/sha256/` 和 `tmp/` 必须位于同一文件系统，不要单独挂载这两个子目录。
+- `CACHE_DIR` 下的 `sha256/`、`manifests/sha256/` 和 `tmp/` 必须位于同一文件系统，不要单独挂载这些子目录。
 - 缓存命中时不会校验文件内容。如果缓存文件损坏，删除相应类型目录下对应的文件即可。
 
 ### HA 配置
 
-每个副本独占一个可写的 `CACHE_DIR`，与其他副本共用以下配置。所有副本连接同一个 PostgreSQL 读写端点，支持直连和 PgBouncer transaction 模式（包括 `max_prepared_statements=0`）。启动或重连时自动核对 `registryproxy` schema，迁移账号需要建 schema 和表的权限。数据库不可用、版本或校验和错误时保留普通代理服务。
+为每个缓存域准备一个独立的 PostgreSQL 数据库和一个专用的 S3 前缀。所有副本使用相同的上游、认证、存储和回收配置。每个副本的 `CACHE_DIR` 需对 `65532:65532` 可写，启动时只清理 `tmp/` 下形如 `rp-<UUID>` 的临时文件。
+
+所有副本连接同一个 PostgreSQL 读写端点，支持直连和 PgBouncer transaction 模式（包括 `max_prepared_statements=0`）。每个副本最多使用 8 个数据库连接。程序在建立连接时校验并自动迁移固定的 `registryproxy` schema，数据库账号需要建 schema、建表和读写权限。
 
 | 变量 | 默认值 | 用途 |
 |---|---|---|
-| `DATABASE_URL` | 必填 | PostgreSQL URL，通过 Secret 注入 |
+| `DATABASE_URL` | 必填 | PostgreSQL 连接串，格式为 `postgresql://用户:密码@主机:5432/数据库`，通过 Secret 注入 |
 | `S3_BUCKET`、`S3_REGION` | 必填 | 已建桶、区域 |
-| `S3_ENDPOINT` | 按区域选择 | S3 兼容服务的 HTTP(S) origin |
+| `S3_ENDPOINT` | 按区域选择 | S3 兼容服务地址，例如 `https://s3.example.com`，只填协议、主机和可选端口 |
 | `S3_PATH_STYLE` | `false` | 兼容服务需要路径寻址时设为 `true` |
-| `S3_PREFIX` | `registryproxy/v1/` | 本缓存域独占的对象前缀 |
+| `S3_PREFIX` | `registryproxy/v1/` | 相对对象前缀，省略末尾的 `/` 时自动补齐 |
 | `CACHE_RECONCILE_INTERVAL` | `24h` | 孤儿对象和未完成分片的巡检间隔 |
-| `INTERNAL_PORT` | `8081` | 仅供副本之间读取在途 Blob |
-| `ADVERTISE_ADDR` | 每副本必填 | 其他副本可直接访问的 HTTP origin，例如 `http://proxy-0.proxy-internal:8081` |
+| `INTERNAL_PORT` | `8081` | 仅读取在途 Blob，必须与公共端口 `PORT` 不同 |
+| `ADVERTISE_ADDR` | 每副本必填 | 直达本副本的 HTTP 地址，如 `http://proxy-0.proxy-headless:8081`，禁止携带凭据、路径、查询参数或片段 |
 
-健康时，各副本通过数据库租约合并同一层的冷拉取。持有者将数据写入临时目录，其他副本通过独立的内部 HTTP 端口读取，S3 上传与客户端读取并行。只有通过完整性校验且已上传的对象才会发布。请仅允许同组副本访问内部端口，使用相同的上游、认证和回收配置。
+例如，在同一台 Docker 主机上启动两个副本。先在权限受限的 `ha.env` 中按 `名称=值` 每行一项填写 `DATABASE_URL`、`S3_BUCKET`、`S3_REGION` 和所需的 S3 凭据或兼容端点参数。确保容器能访问这些服务。
 
-共享依赖故障时，受影响的请求在发出响应头前尽力回源，恢复后自动重试缓存。传输中断时请重新拉取。Tag 始终回源。HA 下撤销权限时应停止整个缓存域，切换到新的数据库和 S3 前缀，验证旧对象不可命中再开放入口。
+```bash
+docker network create registry-proxy
+for port in 3000 3001; do
+  docker run -d --name "proxy-$port" --network registry-proxy --stop-timeout 45 \
+    -p "127.0.0.1:$port:3000" --env-file ha.env \
+    -e CACHE_MODE=ha -e CACHE_DIR=/cache \
+    -e "ADVERTISE_ADDR=http://proxy-$port:8081" \
+    mmx233/registry-proxy:latest
+done
+```
 
-HA 只接受字节水位，容量按有效对象的正文大小计算。每个副本使用 SDK 默认凭据链，支持工作负载身份或通过 Secret 提供 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY` 和可选的 `AWS_SESSION_TOKEN`。
+将反向代理指向宿主机的 `127.0.0.1:3000` 和 `127.0.0.1:3001`。内部端口只允许同组副本访问，`ADVERTISE_ADDR` 必须指向各自的容器，不能填负载均衡地址。并发冷拉取同一层时，持有数据库租约的副本边下载边上传 S3，其他副本通过内部 HTTP 读取在途数据。只有通过完整性校验且已上传的对象才会发布。
 
-每个副本保留至多 8192 条元数据，默认 60 秒后重新查库，访问时间每 30 秒按 UUID 合并写回，短 TTL 会缩短这两个周期。进程退出或数据库故障时最近的触达可能丢失。过期或超过水位的对象先从有效容量扣除，默认 10 分钟后删除实际数据。宽限期内其他副本仍可能命中旧代对象，HEAD 也可能短暂返回已失效元数据。
+#### S3 权限
 
-应用会在专用前缀内巡检超过 24 小时的孤儿和未完成上传。需允许列举对象、列举桶内未完成分片、读写和删除专属前缀下的对象、分片上传及中止。为兼容部分端点的分片列表行为，应用分页读取桶级上传列表，再严格筛选前缀、路径、UUID 和引用。建议使用独占桶。无需另行配置生命周期策略。
+使用 AWS SDK 默认凭据链，可用工作负载身份，或通过 Secret 注入 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY` 和可选的 `AWS_SESSION_TOKEN`。以默认前缀为例，预建桶后授予以下 S3 IAM 操作。
+
+| 资源 | 操作 | 范围 |
+|---|---|---|
+| `arn:aws:s3:::<bucket>` | `s3:ListBucket` | 可用 `s3:prefix` 限定为 `registryproxy/v1/` |
+| `arn:aws:s3:::<bucket>` | `s3:ListBucketMultipartUploads` | 程序分页列举全桶未完成上传，再筛选前缀，建议独占桶 |
+| `arn:aws:s3:::<bucket>/registryproxy/v1/*` | `s3:GetObject`、`s3:PutObject`、`s3:DeleteObject`、`s3:AbortMultipartUpload` | 读取正文和元数据、写入、删除及中止分片上传 |
+
+#### HA 容量与回收
+
+`CACHE_GC_THRESHOLD` 只接受字节水位，例如 `400Gi:500Gi`。有效对象正文总量超过 500 GiB 时，按最近访问时间从旧到新回收到 400 GiB。对象标记删除后立即从统计中扣除，至少 10 分钟后才会清理 S3 数据。请为检查间隔内的新增写入、待删除对象、孤儿和未完成上传预留空间，按桶实际用量监控容量。
+
+每个副本保留至多 8192 条元数据，默认 60 秒后重新查库，访问时间每 30 秒按 UUID 合并写回，短 TTL 会缩短这两个周期。进程退出或数据库故障可能丢失最近的访问记录，导致提前回收。其他副本可能短暂命中旧对象，HEAD 也可能返回已失效的元数据。
+
+即使省略 TTL 和水位，程序仍会清理到期租约和待删除数据，并按 `CACHE_RECONCILE_INTERVAL` 巡检前缀内超过 24 小时的孤儿对象和未完成上传。无需另配生命周期策略。
+
+## Kubernetes 部署
+
+在仓库根目录使用 [Helm Chart](charts/registryproxy)。默认 `cache.mode=none`，运行单副本 Deployment。按需设置 `image.repository` 和 `image.tag` 指向已发布的镜像版本。
+
+```bash
+helm upgrade --install registryproxy ./charts/registryproxy
+```
+
+使用本地缓存时，必须指定已有的独占可写 PVC。将 `registry-cache` 替换为 PVC 名称，Chart 使用单副本和 `Recreate` 策略。
+
+```bash
+helm upgrade --install registryproxy ./charts/registryproxy \
+  --set cache.mode=local --set cache.local.existingClaim=registry-cache
+```
+
+部署 HA 时，在目标命名空间预建 Secret `registryproxy-credentials`，键名使用 `DATABASE_URL` 和所需的 AWS 凭据变量名。将以下内容保存为 `ha-values.yaml`，按实际情况替换桶名和区域。
+
+```yaml
+replicaCount: 2
+existingSecret: registryproxy-credentials
+cache:
+  mode: ha
+  ha:
+    bucket: example-registry-cache
+    region: us-east-1
+    sizeLimit: 12Gi
+networkPolicy:
+  enabled: true
+extraEnv:
+  - name: CACHE_TEMP_MAX_SIZE
+    value: "10Gi"
+  - name: CACHE_TEMP_MIN_FREE
+    value: "2Gi"
+```
+
+```bash
+helm upgrade --install registryproxy-ha ./charts/registryproxy -f ha-values.yaml
+```
+
+- S3 兼容服务可设置 `cache.ha.endpoint`、`cache.ha.pathStyle` 和 `cache.ha.prefix`。通过 `extraEnv` 补充上游、认证模式和回收策略等配置，凭据通过 `existingSecret` 注入。
+- HA 使用 StatefulSet，默认两个副本，每个 Pod 独占一个 `emptyDir`。`cache.ha.sizeLimit` 限制卷大小，应用的临时空间预留需另设。扩缩容时修改 `replicaCount` 后重新执行升级命令。
+- 公共 Service 只暴露 `service.port`。Chart 使用 Pod 名、Headless Service 和 `cache.ha.internalPort` 生成各自的 `ADVERTISE_ADDR`，排空期间仍发布内部地址。
+- `networkPolicy.enabled` 默认关闭。示例允许公共端口和探针流量，内部端口只放行同命名空间、同一 release 的 HA Pod。部署后确认网络插件执行了策略，并从组内、组外分别验证内部端口的连通性和隔离效果。
 
 ## 健康检查
 
-`GET /healthz` 返回 `ok`，不需要认证。镜像内没有 shell，请使用编排平台的 HTTP 健康检查，而不是在容器内执行命令。
+镜像内没有 shell，请在公共端口使用编排平台的 HTTP 探针。
+
+- 存活探针 `GET /healthz` 返回 `200` 和正文 `ok`。
+- 就绪探针 `GET /readyz` 在公共入口可接流量时返回 `200`，排空时返回 `503`。
+
+两项探针均无需认证。PostgreSQL 或 S3 故障时代理仍可就绪，受影响的请求在发出响应头前尽量回源，依赖恢复后自动重试缓存。传输中断时客户端需重新拉取。
+
+静态配置错误会导致启动失败。数据库迁移版本或校验和不匹配时，程序记录错误并保留普通代理服务。排查时可临时设置 `RUST_LOG=info,registry_proxy=debug`，通过摘要或对象 UUID 核对缓存命中、合并下载、透传及清理日志。分享日志前请移除连接串、凭据和签名 URL。
+
+## 升级与回切
+
+### 迁移到 HA
+
+1. 保存原镜像版本、配置和缓存卷位置。继续使用 `local` 时可直接挂载原目录。迁入 HA 时使用独立数据库和空前缀，保留原卷供回切，HA 从冷缓存开始填充。
+2. 用独立的 release 启动 HA，验证所用数据库直连或事务池能完成迁移。确认副本间的 DNS 解析和内部端口连通。
+3. 向一个副本请求 `GET /v2/<仓库>/blobs/sha256:<摘要>`，完整下载一个未缓存的 Blob。等对象发布后，在另一个副本重复请求，确认日志显示命中且上游请求数没有增加。重启首个副本后再验证一次。按 Tag 请求始终回源。
+4. 将入口切到 HA 公共 Service，确认拉取成功后排空旧实例。
+
+### 滚动升级
+
+确认新旧版本支持共用数据库及对象布局，再更新 `image.tag` 并执行 Helm 升级。逐个替换副本，每个新副本就绪后检查缓存读写和迁移日志。若出现 schema 不兼容，暂停滚动并核对版本。
+
+收到 `SIGTERM` 或 `SIGINT` 后，实例进入排空状态，停止接纳新的缓存填充和维护任务，保留在途请求和内部读取，最多等待 30 秒。Chart 为 Pod 预留 45 秒退出时间。未完成的下载由客户端重试，其他副本可在租约释放或到期后重新竞争下载。
+
+### 回切
+
+先停止向新实例分发请求并排空，使用原镜像、原配置和原缓存目录恢复旧实例，确认就绪后切回流量。需要立即恢复纯代理时，可用当前镜像显式设置 `CACHE_MODE=none`。保留 HA 数据库和 S3 前缀供核对，避免直接逆向修改 schema。
+
+### 撤权
+
+撤销上游凭据或缩小账号权限时，先关闭入口并停止整个信任域的所有副本，更新凭据与路由。
+
+- `local` 清空 `CACHE_DIR/sha256/` 和 `CACHE_DIR/manifests/sha256/`。
+- `ha` 同时切换到全新数据库和空的 S3 前缀，单独清退旧存储。回切时也要隔离旧缓存。
+
+重启后通过受控入口按摘要请求已撤权的私有 Blob 和 Manifest，确认无法再读到旧内容后再开放入口。
 
 ## 反向代理
 

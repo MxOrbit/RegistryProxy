@@ -422,14 +422,7 @@ impl Proxy<'_> {
         };
         let response = self
             .send(client, Method::GET, endpoint.clone(), headers)
-            .await
-            .map_err(|err| {
-                if credential.is_some() {
-                    err.without_url()
-                } else {
-                    err
-                }
-            })?;
+            .await?;
         let success = response.status().is_success();
         if credential.is_some() && !success {
             return Err(match response.status() {
@@ -445,13 +438,10 @@ impl Proxy<'_> {
             return Ok(None);
         }
         // Hub's direct exchange reports malformed response bodies as upstream errors.
-        let body = response.bytes().await.map_err(|err| {
-            if credential.is_some() {
-                err.without_url()
-            } else {
-                err
-            }
-        })?;
+        let body = response
+            .bytes()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         let json = serde_json::from_slice(&body)?;
         let header = bearer_from_json(&json).filter(|_| success);
         if credential.is_some() && header.is_none() {

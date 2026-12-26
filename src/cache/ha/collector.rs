@@ -1,7 +1,4 @@
-use std::{
-    sync::{Weak, atomic::Ordering},
-    time::Duration,
-};
+use std::{sync::Weak, time::Duration};
 
 use sqlx::Error;
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
@@ -41,7 +38,8 @@ pub(super) async fn run(ha: Weak<Ha>, config: CacheConfig) {
         return;
     };
     while let Some(active) = ha.upgrade() {
-        if active.stopping.load(Ordering::Acquire) {
+        let running = active.tasks.token();
+        if active.tasks.is_closed() {
             return;
         }
         let poll = config.gc_interval.min(active.policy.lease / 3);
@@ -51,9 +49,10 @@ pub(super) async fn run(ha: Weak<Ha>, config: CacheConfig) {
         {
             warn!("shared cache maintenance interrupted");
         }
-        if active.stopping.load(Ordering::Acquire) {
+        if active.tasks.is_closed() {
             return;
         }
+        drop(running);
         drop(active);
         sleep(poll).await;
     }
@@ -66,26 +65,31 @@ async fn cycle(ha: &Ha, config: &CacheConfig, reconcile_interval: Duration) -> R
     let Some(lease) = acquired else {
         return Ok(());
     };
+    let round = lease.owner;
+    let start = Instant::now();
+    tracing::debug!(%round,"cache maintenance started");
     tokio::select! {
         biased;
         result = renew(ha, &lease) => result?,
         result = collect(ha, &lease, config, reconcile_interval) => result?,
     }
-    let delay = if ha.stopping.load(Ordering::Acquire) {
+    let delay = if ha.tasks.is_closed() {
         Duration::ZERO
     } else {
         config.gc_interval
     };
-    timeout_at(lease.deadline(), lease.finish(delay))
+    let result = timeout_at(lease.deadline(), lease.finish(delay))
         .await
-        .map_err(|_| Error::RowNotFound)?
+        .map_err(|_| Error::RowNotFound)?;
+    tracing::info!(%round,success=result.is_ok(),elapsed_ms=start.elapsed().as_millis(),"cache maintenance finished");
+    result
 }
 
 async fn renew(ha: &Ha, lease: &Maintenance) -> Result<(), Error> {
     loop {
         let deadline = lease.deadline();
         sleep_until(deadline - ha.policy.lease / 2).await;
-        if ha.stopping.load(Ordering::Acquire) {
+        if ha.tasks.is_closed() {
             return Ok(());
         }
         timeout_at(deadline, lease.renew(ha.policy.lease))
@@ -103,7 +107,7 @@ async fn collect(
     let started = Instant::now();
     delete_due(ha, lease).await?;
     if let Some(ttl) = config.ttl {
-        while !ha.stopping.load(Ordering::Acquire) {
+        while !ha.tasks.is_closed() {
             if lease.mark_expired(ttl, ha.policy.grace).await? == 0 {
                 break;
             }
@@ -111,19 +115,19 @@ async fn collect(
     }
     if let Some(Threshold::Bytes { low, high }) = config.threshold {
         let mut trigger = high as i64;
-        while !ha.stopping.load(Ordering::Acquire) {
+        while !ha.tasks.is_closed() {
             if lease.mark_lru(trigger, low as i64, ha.policy.grace).await? == 0 {
                 break;
             }
             trigger = low as i64;
         }
     }
-    while !ha.stopping.load(Ordering::Acquire) {
+    while !ha.tasks.is_closed() {
         if lease.clear_expired_downloads().await? < BATCH_SIZE as u64 {
             break;
         }
     }
-    if ha.stopping.load(Ordering::Acquire) {
+    if ha.tasks.is_closed() {
         return Ok(());
     }
     let Some(mut cursor) = lease.scan_cursor().await? else {
@@ -131,7 +135,7 @@ async fn collect(
     };
     let budget = config.gc_interval.min(ha.policy.lease / 2);
     for _ in 0..PAGES_PER_ROUND {
-        if ha.stopping.load(Ordering::Acquire) {
+        if ha.tasks.is_closed() {
             break;
         }
         match scan::page(ha, lease, cursor).await {
@@ -154,12 +158,12 @@ async fn collect(
 
 async fn delete_due(ha: &Ha, lease: &Maintenance) -> Result<(), Error> {
     let mut after = None;
-    while !ha.stopping.load(Ordering::Acquire) {
+    while !ha.tasks.is_closed() {
         let mut batch = lease.claim_due(after.as_ref()).await?;
         let mut deleted = Vec::with_capacity(batch.len());
         for item in &batch {
             lease.check().await?;
-            if ha.stopping.load(Ordering::Acquire) {
+            if ha.tasks.is_closed() {
                 break;
             }
             match Store::delete(&ha.store, &item.key, item.object_id).await {

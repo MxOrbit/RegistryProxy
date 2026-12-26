@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["cache", "image", "service", "networkPolicy"],
+  "definitions": {
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+  },
+  "properties": {
+    "replicaCount": {
+      "description": "Defaults to two replicas for HA and one otherwise.",
+      "type": ["integer", "null"],
+      "minimum": 1
+    },
+    "image": {
+      "type": "object",
+      "required": ["repository", "tag", "pullPolicy"],
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": ["string", "number"], "minLength": 1 },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "podLabels": { "type": "object", "additionalProperties": { "type": "string" } },
+    "extraEnv": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "value": { "type": "string" },
+          "valueFrom": { "type": "object" }
+        }
+      }
+    },
+    "existingSecret": {
+      "description": "Secret imported via envFrom. HA requires DATABASE_URL and may use AWS credentials from this Secret.",
+      "type": "string"
+    },
+    "service": {
+      "type": "object",
+      "required": ["port"],
+      "properties": { "port": { "$ref": "#/definitions/port" } }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "properties": { "enabled": { "type": "boolean" } }
+    },
+    "cache": {
+      "type": "object",
+      "required": ["mode"],
+      "properties": {
+        "mode": { "enum": ["none", "local", "ha"] },
+        "local": {
+          "type": "object",
+          "properties": {
+            "existingClaim": {
+              "description": "Required in local mode. The PVC must be exclusive and writable by UID 65532.",
+              "type": "string"
+            }
+          }
+        },
+        "ha": {
+          "type": "object",
+          "properties": {
+            "internalPort": { "$ref": "#/definitions/port" },
+            "bucket": { "type": "string" },
+            "region": { "type": "string" },
+            "endpoint": { "type": "string" },
+            "pathStyle": { "type": "boolean" },
+            "prefix": { "type": "string" },
+            "sizeLimit": {
+              "description": "HA emptyDir limit. Set CACHE_TEMP_MAX_SIZE and CACHE_TEMP_MIN_FREE independently in extraEnv.",
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "cache": { "properties": { "mode": { "const": "local" } } } } },
+      "then": {
+        "properties": {
+          "replicaCount": { "enum": [1, null] },
+          "cache": {
+            "required": ["local"],
+            "properties": {
+              "local": {
+                "required": ["existingClaim"],
+                "properties": { "existingClaim": { "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" } }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "cache": { "properties": { "mode": { "const": "ha" } } } } },
+      "then": {
+        "required": ["existingSecret"],
+        "properties": {
+          "existingSecret": { "minLength": 1 },
+          "cache": {
+            "required": ["ha"],
+            "properties": {
+              "ha": {
+                "required": ["bucket", "region", "internalPort", "pathStyle", "prefix"],
+                "properties": {
+                  "bucket": { "pattern": "\\S" },
+                  "region": { "pattern": "\\S" }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

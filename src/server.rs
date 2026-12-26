@@ -1,11 +1,12 @@
-use std::process::ExitCode;
+use std::{process::ExitCode, time::Duration};
 
 use crate::{
     AppState, Config,
     config::{AuthMode, Mode},
     router,
 };
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, task::JoinSet, time::timeout};
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 pub async fn serve(config: Config) -> ExitCode {
@@ -36,6 +37,8 @@ pub async fn serve(config: Config) -> ExitCode {
         }
     };
 
+    let mut servers = JoinSet::new();
+    let stop = CancellationToken::new();
     if let Some(cache) = &state.cache
         && let Some(ha) = cache.ha()
         && let Some(config) = &state.config.cache
@@ -50,14 +53,20 @@ pub async fn serve(config: Config) -> ExitCode {
             }
         };
         let app = crate::internal::router(cache.clone());
-        tokio::spawn(async move {
-            if let Err(error) = axum::serve(internal, app).await {
-                error!(%error,"internal service failed");
-            }
+        let shutdown = stop.clone();
+        servers.spawn(async move {
+            axum::serve(internal, app)
+                .with_graceful_shutdown(shutdown.cancelled_owned())
+                .await
         });
         ha.warm(config).await;
     }
-    info!("Registry Proxy listening on port {port}");
+    let cache_mode = match &state.config.cache {
+        None => "none",
+        Some(config) if config.ha.is_some() => "ha",
+        Some(_) => "local",
+    };
+    info!(port, mode = cache_mode, "Registry Proxy listening");
     info!("Mode: {}", mode.as_str());
     info!("Auth: {auth}");
     match mode {
@@ -68,14 +77,39 @@ pub async fn serve(config: Config) -> ExitCode {
         info!("Cache: {}", dir.display());
     }
 
-    if let Err(err) = axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-    {
-        error!("server error: {err}");
-        return ExitCode::FAILURE;
+    let tasks = state.tasks.clone();
+    let shutdown = stop.clone();
+    servers.spawn(async move {
+        axum::serve(listener, router(state))
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+    });
+    tokio::select! {
+        result=servers.join_next()=>{
+            error!(?result,"listener stopped unexpectedly");
+            return ExitCode::FAILURE;
+        }
+        ()=shutdown_signal()=>{}
     }
-    ExitCode::SUCCESS
+    tasks.close();
+    let drain = async {
+        tasks.wait().await;
+        stop.cancel();
+        while let Some(result) = servers.join_next().await {
+            if !matches!(result, Ok(Ok(()))) {
+                error!(?result, "server failed during shutdown");
+                return ExitCode::FAILURE;
+            }
+        }
+        ExitCode::SUCCESS
+    };
+    match timeout(Duration::from_secs(30), drain).await {
+        Ok(status) => status,
+        Err(_) => {
+            warn!(remaining = tasks.len(), "drain deadline reached");
+            ExitCode::SUCCESS
+        }
+    }
 }
 
 async fn shutdown_signal() {

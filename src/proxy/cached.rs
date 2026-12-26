@@ -74,7 +74,7 @@ impl Proxy<'_> {
         path: &str,
     ) -> Result<Response, UpstreamError> {
         if self.method == Method::HEAD && range.is_some() {
-            return self.bypass(path).await;
+            return self.bypass(path, "head_range").await;
         }
         if let Target::Digest(key) = &target {
             for attempt in 0..2 {
@@ -84,25 +84,25 @@ impl Proxy<'_> {
                             debug!(kind=?key.kind,digest=key.hex,"cache hit");
                             return Ok(self.hit(key, source, range));
                         }
-                        return self.bypass(path).await;
+                        return self.bypass(path, "accept").await;
                     }
                     Lookup::Remote(Remote::Object(object)) => {
                         match self.shared(cache, &object, range).await {
                             Ok(response) => return Ok(response),
                             Err(ReadError::Missing) if attempt == 0 => continue,
-                            Err(_) => return self.bypass(path).await,
+                            Err(_) => return self.bypass(path, "storage").await,
                         }
                     }
                     Lookup::Miss => {
                         debug!(kind=?key.kind,digest=key.hex,"cache miss");
                         break;
                     }
-                    _ => return self.bypass(path).await,
+                    _ => return self.bypass(path, "lookup").await,
                 }
             }
         }
         if self.method != Method::GET || range.is_some() || cache.is_paused() {
-            return self.bypass(path).await;
+            return self.bypass(path, "not_eligible").await;
         }
         match target {
             Target::Digest(key) if key.kind == Kind::Blob => self.cold_blob(cache, key, path).await,
@@ -120,7 +120,7 @@ impl Proxy<'_> {
         let mut retry = true;
         let filler = loop {
             let next = match cache.join(&key) {
-                Join::Bypass => return self.bypass(path).await,
+                Join::Bypass => return self.bypass(path, "capacity").await,
                 Join::Owner(mut filler) => match filler.prepare().await {
                     Lookup::Miss => break filler,
                     other => other,
@@ -135,7 +135,7 @@ impl Proxy<'_> {
                 Lookup::Remote(Remote::Object(object)) => {
                     match self.shared(cache, &object, None).await {
                         Ok(response) => return Ok(response),
-                        Err(ReadError::Unavailable) => return self.bypass(path).await,
+                        Err(ReadError::Unavailable) => return self.bypass(path, "storage").await,
                         Err(ReadError::Missing) => {}
                     }
                 }
@@ -144,6 +144,7 @@ impl Proxy<'_> {
                     if let Some((len, response)) =
                         crate::internal::fetch(ha, &key, &owner, id).await
                     {
+                        debug!(object_id=%id,bytes=len,kind="blob","cache peer join");
                         let headers = object_headers(
                             &key,
                             len,
@@ -153,10 +154,10 @@ impl Proxy<'_> {
                     }
                 }
                 Lookup::Retry => {}
-                _ => return self.bypass(path).await,
+                _ => return self.bypass(path, "coordination").await,
             }
             if !retry {
-                return self.bypass(path).await;
+                return self.bypass(path, "peer_unavailable").await;
             }
             retry = false;
         };
@@ -174,8 +175,8 @@ impl Proxy<'_> {
         Ok(self.client_response(status, headers, upstream))
     }
 
-    async fn bypass(&self, path: &str) -> Result<Response, UpstreamError> {
-        debug!("cache bypass");
+    async fn bypass(&self, path: &str, reason: &'static str) -> Result<Response, UpstreamError> {
+        debug!(reason, "cache bypass");
         let (status, headers, upstream) = self.fetch_content(path, None).await?;
         Ok(self.client_response(status, headers, upstream))
     }

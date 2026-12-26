@@ -14,6 +14,7 @@ use std::{
 
 use axum::{body::Bytes, http::HeaderValue};
 use tokio::{task::spawn_blocking, time::MissedTickBehavior};
+use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
 use super::{CacheKey, Kind, Lookup, Source, blocking, is_digest_hex};
@@ -55,7 +56,11 @@ struct Usage {
 
 impl Local {
     /// Prepares the cache directories and starts periodic collection. Requires a Tokio runtime.
-    pub(super) fn open(config: &CacheConfig, tmp: &Path) -> Result<Arc<Self>, String> {
+    pub(super) fn open(
+        config: &CacheConfig,
+        tmp: &Path,
+        tasks: TaskTracker,
+    ) -> Result<Arc<Self>, String> {
         let failed = |action: &str, err: io::Error| {
             format!(
                 "CACHE_DIR {}: failed to {action}: {err}",
@@ -100,6 +105,7 @@ impl Local {
         tokio::spawn(collect_periodically(
             Arc::downgrade(&cache),
             config.gc_interval,
+            tasks,
         ));
         Ok(cache)
     }
@@ -393,11 +399,15 @@ fn probe_publish(tmp: &Path, dir: &Path) -> io::Result<()> {
     fs::remove_file(published)
 }
 
-async fn collect_periodically(cache: Weak<Local>, period: Duration) {
+async fn collect_periodically(cache: Weak<Local>, period: Duration, tasks: TaskTracker) {
     let mut ticks = tokio::time::interval(period);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
+        let _active = tasks.token();
+        if tasks.is_closed() {
+            return;
+        }
         let Some(cache) = cache.upgrade() else {
             return;
         };
@@ -492,7 +502,7 @@ mod tests {
         for path in [&blob, &manifest] {
             File::open(path).unwrap().set_modified(old).unwrap();
         }
-        let local = Local::open(&config, &tmp).unwrap();
+        let local = Local::open(&config, &tmp, TaskTracker::new()).unwrap();
         let mut cached = local.cached_bytes.lock().await;
         assert_eq!(*cached, pending.len + BODY.len() as u64);
         let Lookup::Hit(source) = local.lookup(&key).await else {
@@ -519,7 +529,7 @@ mod tests {
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         let future = b"RPMF\x02";
         fs::write(&target, future).unwrap();
-        let local = Local::open(&config, &tmp).unwrap();
+        let local = Local::open(&config, &tmp, TaskTracker::new()).unwrap();
         assert!(matches!(local.lookup(&key).await, Lookup::Miss));
         local
             .publish_manifest(&key, MEDIA_TYPE, Bytes::from_static(BODY))
@@ -539,7 +549,7 @@ mod tests {
         let target = config.dir.join("manifests/sha256").join(&key.hex);
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::write(&target, b"RPMF\x01").unwrap();
-        let local = Local::open(&config, &tmp).unwrap();
+        let local = Local::open(&config, &tmp, TaskTracker::new()).unwrap();
         assert!(matches!(local.lookup(&key).await, Lookup::Miss));
         let mut writers = tokio::task::JoinSet::new();
         for _ in 0..16 {

@@ -1,0 +1,26 @@
+replicaCount: null
+image:
+  repository: mmx233/registry-proxy
+  tag: latest
+  pullPolicy: IfNotPresent
+
+podLabels: {}
+extraEnv: []
+existingSecret: ""
+service:
+  port: 3000
+networkPolicy:
+  enabled: false
+
+cache:
+  mode: none
+  local:
+    existingClaim: ""
+  ha:
+    internalPort: 8081
+    bucket: ""
+    region: ""
+    endpoint: ""
+    pathStyle: false
+    prefix: registryproxy/v1/
+    sizeLimit: ""

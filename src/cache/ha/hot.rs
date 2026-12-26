@@ -114,7 +114,8 @@ pub(super) async fn run(ha: Weak<Ha>, period: Duration) {
     loop {
         ticks.tick().await;
         let Some(ha) = ha.upgrade() else { return };
-        if ha.stopping.load(std::sync::atomic::Ordering::Acquire) {
+        let _active = ha.tasks.token();
+        if ha.tasks.is_closed() {
             return;
         }
         let snapshot = ha.hot.snapshot();

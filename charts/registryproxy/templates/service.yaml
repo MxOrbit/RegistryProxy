@@ -1,0 +1,33 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "registryproxy.fullname" . }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "registryproxy.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "registryproxy.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+{{- if eq .Values.cache.mode "ha" }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "registryproxy.headless" . }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "registryproxy.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "registryproxy.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: internal
+      port: {{ .Values.cache.ha.internalPort }}
+      targetPort: internal
+{{- end }}

@@ -132,8 +132,12 @@ impl Db {
         .unwrap_or(Err(Error::PoolTimedOut));
         if probe.is_some() && result.is_ok() {
             self.ready.store(true, Ordering::Release);
-        } else if result.is_err() && self.pool.size() == 0 {
-            self.ready.store(false, Ordering::Release);
+            tracing::info!(mode = "ha", "cache database available");
+        } else if result.is_err()
+            && self.pool.size() == 0
+            && self.ready.swap(false, Ordering::AcqRel)
+        {
+            tracing::warn!(mode = "ha", "cache database unavailable");
         }
         result.map_err(|error| match error {
             Error::PoolTimedOut | Error::PoolClosed => error,

@@ -25,6 +25,7 @@ use tokio::{
     sync::watch,
     time::{Instant, sleep_until, timeout, timeout_at},
 };
+use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -44,7 +45,7 @@ pub(crate) struct Ha {
     db: Db,
     policy: collector::Policy,
     hot: hot::Hot,
-    stopping: AtomicBool,
+    tasks: TaskTracker,
     store: Store,
     address: String,
     pub(crate) peer: reqwest::Client,
@@ -88,7 +89,11 @@ impl Lease {
 }
 
 impl Ha {
-    pub(super) fn new(config: &HaConfig, gc: &CacheConfig) -> Result<Arc<Self>, String> {
+    pub(super) fn new(
+        config: &HaConfig,
+        gc: &CacheConfig,
+        tasks: TaskTracker,
+    ) -> Result<Arc<Self>, String> {
         let peer = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -99,7 +104,7 @@ impl Ha {
         let ha = Arc::new(Self {
             hot: hot::Hot::new(gc.ttl),
             policy: policy(),
-            stopping: AtomicBool::new(false),
+            tasks,
             db: Db::new(&config.database_url)?,
             address: config.advertise_addr.clone(),
             store: Store::new(config),
@@ -146,7 +151,7 @@ impl Ha {
                 let committing = publishing.clone();
                 let db = self.db.clone();
                 let key = key.clone();
-                tokio::spawn(async move {
+                self.tasks.spawn(async move {
                     let mut until = end;
                     loop {
                         let renew_at = until - (LEASE - RENEW);

@@ -1,7 +1,4 @@
-use std::{
-    sync::atomic::Ordering,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_s3::{error::ProvideErrorMetadata, primitives::DateTime};
 use tokio::time::{Instant, timeout_at};
@@ -110,7 +107,7 @@ async fn bounded<T>(
     request: impl Future<Output = T>,
 ) -> Result<T, ()> {
     let now = Instant::now();
-    if ha.stopping.load(Ordering::Acquire) || now >= lease.deadline() {
+    if ha.tasks.is_closed() || now >= lease.deadline() {
         return Err(());
     }
     let deadline = lease.deadline().min(now + TIMEOUT);

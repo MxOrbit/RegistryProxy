@@ -24,7 +24,7 @@ use axum::{
 };
 use reqwest::Url;
 use serde_json::json;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::{
     AppState,
@@ -61,7 +61,17 @@ pub(crate) async fn handle(State(state): State<AppState>, req: Request) -> Respo
     }
 
     let proxy = Proxy::new(&state, &parts, upstream);
-    match proxy.forward(path, query.as_deref()).await {
+    let started = std::time::Instant::now();
+    let result = proxy.forward(path, query.as_deref()).await;
+    if let Ok(response) = &result {
+        let bytes = response
+            .headers()
+            .get(axum::http::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        debug!(method=%parts.method,status=response.status().as_u16(),bytes,elapsed_ms=started.elapsed().as_millis(),"response headers ready");
+    }
+    match result {
         Ok(response) => response,
         Err(UpstreamError::InvalidTarget) => invalid_target_response(),
         Err(UpstreamError::AccessDenied(reason)) => {
@@ -74,9 +84,8 @@ pub(crate) async fn handle(State(state): State<AppState>, req: Request) -> Respo
         Err(UpstreamError::Failed(message)) => {
             warn!(
                 method = %parts.method,
-                path = parts.uri.path(),
                 upstream = proxy.upstream,
-                "upstream request failed: {message}"
+                "upstream request failed"
             );
             bad_gateway_response(message)
         }
@@ -261,7 +270,12 @@ impl<'a> Proxy<'a> {
         url: Url,
         headers: HeaderMap,
     ) -> reqwest::Result<reqwest::Response> {
-        client.request(method, url).headers(headers).send().await
+        client
+            .request(method, url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
     }
 
     fn registry_origin(&self) -> String {

@@ -165,6 +165,7 @@ impl Filler {
         len: u64,
         mut upstream: reqwest::Response,
     ) -> io::Result<Result<Source, reqwest::Response>> {
+        let _admission = self.cache.tasks.token();
         if len == 0
             && (upstream
                 .chunk()
@@ -207,6 +208,7 @@ impl Filler {
                 return Ok(Err(upstream));
             }
         };
+        debug!(object_id=%self.id,bytes=len,kind="blob","cache fill");
         self.tmp = Some(tmp);
         let handle = Arc::new(DiskFile {
             file,
@@ -218,7 +220,10 @@ impl Filler {
             state.verified = len == 0;
         });
         let source = Source::growing(handle.clone(), len, self.progress.subscribe());
-        tokio::spawn(self.download(upstream, handle, len));
+        self.cache
+            .tasks
+            .clone()
+            .spawn(self.download(upstream, handle, len));
         Ok(Ok(source))
     }
 
@@ -274,6 +279,7 @@ impl Filler {
             warn!(object_id=%self.id, "blob integrity check failed");
             return false;
         }
+        debug!(object_id=%self.id,bytes=len,kind="blob","download verified");
         self.progress.send_modify(|state| {
             state.readable = len;
             state.verified = true;

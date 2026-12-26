@@ -13,6 +13,7 @@ use std::{
 
 use axum::body::Bytes;
 use tokio::{sync::Semaphore, task::spawn_blocking};
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use crate::config::CacheConfig;
@@ -53,6 +54,7 @@ enum Backend {
 
 pub(crate) struct Cache {
     backend: Backend,
+    pub(crate) tasks: TaskTracker,
     tmp: PathBuf,
     budget: Arc<Budget>,
     pub(crate) manifests: Arc<Semaphore>,
@@ -87,11 +89,13 @@ impl Cache {
         let tmp = config.dir.join("tmp");
         prepare_tmp(&tmp, config.ha.is_some())
             .map_err(|err| format!("CACHE_DIR {}: {err}", config.dir.display()))?;
+        let tasks = TaskTracker::new();
         Ok(Arc::new(Self {
             backend: match &config.ha {
-                Some(ha) => Backend::Ha(ha::Ha::new(ha, config)?),
-                None => Backend::Local(Local::open(config, &tmp)?),
+                Some(ha) => Backend::Ha(ha::Ha::new(ha, config, tasks.clone())?),
+                None => Backend::Local(Local::open(config, &tmp, tasks.clone())?),
             },
+            tasks,
             tmp,
             budget: Budget::new(config),
             manifests: Arc::new(Semaphore::new(8)),
@@ -108,7 +112,8 @@ impl Cache {
     }
 
     pub(crate) fn is_paused(&self) -> bool {
-        matches!(&self.backend, Backend::Local(local) if local.is_paused())
+        self.tasks.is_closed()
+            || matches!(&self.backend, Backend::Local(local) if local.is_paused())
     }
 
     fn write_error(&self, reason: &str) {
@@ -131,11 +136,12 @@ impl Cache {
         content_type: String,
         body: Bytes,
     ) {
+        let _admission = self.tasks.token();
         if self.is_paused() {
             return;
         }
         let cache = self.clone();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let local = match &cache.backend {
                 Backend::Ha(ha) => return ha.persist_manifest(key, &content_type, body).await,
                 Backend::Local(local) => local,
