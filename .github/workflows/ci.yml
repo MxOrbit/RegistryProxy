@@ -50,8 +50,8 @@ jobs:
           tar -xzf crane.tar.gz -C "$RUNNER_TEMP/ha/bin" crane
           echo "$RUNNER_TEMP/ha/bin" >> "$GITHUB_PATH"
 
-      - name: PostgreSQL, transaction pooling, S3 and multi-process pulls
-        timeout-minutes: 20
+      - name: PostgreSQL, transaction pooling, S3 and bridge pulls
+        timeout-minutes: 25
         run: bash tests/ha/services.sh bash tests/ha/run.sh
 
       - name: Check chart modes
@@ -65,6 +65,13 @@ jobs:
           check_chart --set cache.mode=local --set cache.local.existingClaim=registry-cache
           check_chart --set cache.mode=ha --set existingSecret=registryproxy-credentials \
             --set cache.ha.bucket=registry-cache --set cache.ha.region=us-east-1 --set networkPolicy.enabled=true
+          bridge='{"groups":[{"endpoints":[{"address":"primary.example.com"},{"address":"backup.example.com"}]}]}'
+          check_chart --set replicaCount=2 --set existingSecret=registryproxy-credentials --set-json "bridge=$bridge"
+          if helm template registryproxy "$chart" --set-json "bridge=$bridge" \
+            --set 'extraEnv[0].name=BRIDGE_CONFIG_FILE,extraEnv[0].value=/config.json' >/dev/null 2>&1; then
+            echo "Conflicting Bridge configuration was accepted" >&2
+            exit 1
+          fi
 
   docker:
     name: Docker Build

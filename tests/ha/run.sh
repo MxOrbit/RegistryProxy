@@ -9,3 +9,8 @@ for suite in registry network database migration upload cluster http_matrix outa
     echo "Running $suite"
     python3 -u "tests/ha/$suite.py"
 done
+
+for suite in smoke protocol routes cache timing; do
+    echo "Running bridge/$suite"
+    PYTHONPATH=tests/ha:tests/bridge python3 -u "tests/bridge/$suite.py"
+done
