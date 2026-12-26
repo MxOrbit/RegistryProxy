@@ -6,7 +6,7 @@
 
 ## 快速开始
 
-同一个镜像通过 `MODE` 选择上游路由，通过 `CACHE_MODE` 选择缓存方式。
+同一个镜像通过 `MODE` 选择目标 Registry，通过 `CACHE_MODE` 选择缓存方式。默认直连目标，也可以通过 [Bridge](#bridge) 将拉取请求交给有序的远端 RegistryProxy。
 
 | `CACHE_MODE` | 适用场景 | 存储要求 |
 |---|---|---|
@@ -53,6 +53,8 @@ docker run -d -p 3000:3000 registry-proxy
 | `AUTH_USER`  | -                        | 代理入口用户名（`AUTH_MODE=basic` 时必填）      |
 | `AUTH_PASS`  | -                        | 代理入口密码（`AUTH_MODE=basic` 时必填）       |
 | `UPSTREAM_AUTH_FILE` | -               | 上游 registry 凭据 JSON 文件路径，启动时读取一次 |
+| `BRIDGE_CONFIG` / `BRIDGE_CONFIG_FILE` | - | 有序主备配置 JSON 或其文件路径，省略时直连 |
+| `BRIDGE_AUTH` / `BRIDGE_AUTH_FILE` | - | 远端入口凭据 JSON 或其文件路径，按名称引用 |
 | `ROUTES`     | -                        | 自定义路由表 JSON，`MODE=route` 时生效          |
 | `CACHE_MODE` | 自动 | `none` 关闭缓存，`local` 使用本地缓存，`ha` 共享 PostgreSQL 和 S3 |
 | `CACHE_DIR` | - | local 持久目录或 ha 独占临时目录。未指定 CACHE_MODE 时，设置此项即启用 local |
@@ -105,7 +107,7 @@ sudo systemctl restart docker
 ### `ns` 参数
 
 containerd 等客户端配置镜像加速时会在请求上附带 `?ns=<registry>`，代理按它选择上游。
-`ns` 只能是 Docker Hub（`docker.io`）、`UPSTREAM` 或路由表中的 registry，其他值返回 `403`，避免被当作开放代理。
+直连时，`ns` 只能是 Docker Hub（`docker.io`）、`UPSTREAM` 或路由表中的 registry，其他值返回 `403`。启用 Bridge 后按组匹配目标。
 代理在本地处理路由参数，回源只携带各端点支持的协议参数。客户端传入未支持的查询参数时返回 `400`。
 
 ### 认证
@@ -135,6 +137,78 @@ registry 键使用 `host[:port]`，按规范化后的主机名和 HTTPS 端口�
 凭据可以发送到同源 HTTPS token 服务，Docker Hub 还内置允许 `https://auth.docker.io:443`。跨源 token 服务必须通过可选的 `trustedrealms` 显式授权。每项只接受 `https://host[:port]`，可带末尾 `/`。主机和有效端口必须精确匹配，配置值禁止通配符、用户信息、其他路径、查询参数和片段。携带凭据的 token 请求只跟随同源重定向。
 
 上游拒绝配置的凭据，或 token 服务超出信任范围时，代理返回 `403`。携带凭据的 token 请求遇到连接错误、被禁止的重定向或无效 token 响应时，代理返回 `502`。
+
+## Bridge
+
+先部署同版本的远端 RegistryProxy，为每个远端提供公共 HTTPS 入口和可信证书。远端按自己的允许列表和 `UPSTREAM_AUTH_FILE` 回源。将支持相同 Registry、具有相同访问权限的远端放入一组。首个匹配组的第一个端点优先，后续端点按声明顺序备用。只支持一层转发。
+
+### 两副本部署
+
+将下列内容保存为 `bridge-values.yaml`，把地址替换为远端入口的 `host[:port]`。示例中两个远端使用相同的入口 Basic 账号。匿名部署可省略 `existingSecret` 和创建 Secret 的步骤。
+
+```yaml
+replicaCount: 2
+existingSecret: registryproxy-credentials
+cache:
+  mode: none
+bridge:
+  groups:
+    - endpoints:
+        - address: proxy-a.example.com
+        - address: proxy-b.example.com
+```
+
+将远端凭据保存为仅部署者可读的 `bridge-auth.json`。省略 `authRef` 的端点使用 `default`，缺少 `default` 时匿名连接。
+
+```json
+{
+  "default": {"username": "bridge", "password": "replace-with-remote-password"},
+  "overseas": {"username": "reader", "password": "replace-with-second-password"}
+}
+```
+
+```bash
+kubectl create secret generic registryproxy-credentials --from-file=BRIDGE_AUTH=bridge-auth.json
+helm upgrade --install registryproxy ./charts/registryproxy -f bridge-values.yaml
+```
+
+Chart 将 `bridge` 序列化为 `BRIDGE_CONFIG`。也可以用 `extraEnv[].valueFrom.secretKeyRef` 单独引用 `BRIDGE_AUTH`。每个输入只设置一次，检查 `existingSecret` 里通过 `envFrom` 导入的键，避免与模板或 `extraEnv` 重名。显式引用的账号必须存在。
+
+### 环境变量和文件
+
+将配置保存为 `bridge.json`，例如下列三组。配置和凭据可独立选择环境变量或文件，两者都在启动时读取。
+
+```json
+{
+  "retryBudget": "30s",
+  "cooldown": "30s",
+  "groups": [
+    {"endpoints": [{"address": "proxy-a.example.com"}, {"address": "proxy-b.example.com"}]},
+    {"registries": ["docker.io", "ghcr.io"], "endpoints": [{"address": "proxy-c.example.com:8443", "authRef": "overseas"}]},
+    {"registries": ["*"], "endpoints": [{"address": "proxy-d.example.com"}]}
+  ]
+}
+```
+
+使用已安装的二进制启动一个无缓存实例。以下两条命令任选一条。
+
+```bash
+CACHE_MODE=none BRIDGE_CONFIG="$(cat bridge.json)" BRIDGE_AUTH_FILE=bridge-auth.json registry-proxy
+CACHE_MODE=none BRIDGE_CONFIG_FILE=bridge.json BRIDGE_AUTH_FILE=bridge-auth.json registry-proxy
+```
+
+本地按 `ns`、路由模式下的 `hubhost` 或 Host 首标签、`UPSTREAM` 的顺序确定目标。省略 `registries` 表示本地允许列表。精确列表可接纳表外的私有 Registry。`["*"]` 接纳任意合法目标，未命中时由远端决定是否支持。主机名忽略大小写，省略端口等同于 443，`docker.io` 等同于 `registry-1.docker.io`。上例访问 Docker Hub 时顺序为 A、B、C、D，访问 Quay 时为 A、B、D，表外目标只会发往 D。
+
+客户端凭据只用于本地 `AUTH_MODE`。远端只收到对应的 Bridge 账号以及原目标、仓库和引用。请只配置可信端点，按权限分组。**匹配检查发生在本级缓存查询之前。** 通配组允许任何合法目标命中已有 digest，命中时远端无法重新鉴权。缩小权限时请同时清理或更换各级[共享缓存域](#内容缓存)。
+
+### 切换与恢复
+
+- 各副本独立记录故障，空闲和探针不会触发回源。连接或入口错误使整个端点冷却，源站传输失败、5xx 和普通 429 只影响该端点上的目标 Registry。源站 401、403、404 或远端不支持目标会跳到下一匹配组。没有直连兜底。
+- 普通冷却默认 30 秒。所有可用候选都在普通冷却时按原顺序重试。源站 429 带正秒数或未来 HTTP 日期的 `Retry-After` 时必须等到期，最长 600 秒。全部受限时立即返回 429 和最短剩余秒数。到期后下一次真实请求按原顺序选择。
+- 每个地址最多尝试一次。连接最多 5 秒，单次等响应头最多 15 秒（含连接），跨组共享 `retryBudget`，默认 30 秒，到期返回 504。两个可配时长都接受正整数加 `s`、`m`、`h` 或 `d`。发头后正文只设 60 秒读取空闲超时，断流由客户端重试。
+- `none` 独立转发每个请求，远端可以启用自己的缓存。启用本级 local 或 ha 时，已完成 digest 在远端离线时仍可命中，Tag 仍需回源。共享缓存依赖故障时通过同一主备顺序回源，恢复后自动使用缓存。
+
+升级前保存原配置和版本。先升级远端并核对源站权限，再为本地启用 Bridge，分别拉取一个新 Tag 和一个未缓存的层。更新 Secret 后滚动重启本地工作负载。排查时设置 `RUST_LOG=info,registry_proxy=debug`，按 `bridge attempt` 的组、端点和剩余预算查看 `bridge result`、`bridge skip group`、`bridge cooldown`、`bridge fail open` 和 `bridge recovered`。回切前核对本地直连权限和可达性，恢复原部署配置和缓存位置，移除 Bridge 输入后滚动重启。
 
 ## 内容缓存
 
