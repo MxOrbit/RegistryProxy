@@ -1,6 +1,7 @@
 mod cached;
 mod pagination;
 mod query;
+mod representation;
 mod response;
 mod token;
 
@@ -14,7 +15,7 @@ use axum::{
         header::{
             ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, ACCESS_CONTROL_ALLOW_METHODS,
             ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_HEADERS,
-            ALLOW, AUTHORIZATION, CACHE_CONTROL, HOST, RANGE, USER_AGENT,
+            ALLOW, AUTHORIZATION, CACHE_CONTROL, HOST, USER_AGENT,
         },
         request::Parts,
     },
@@ -110,7 +111,7 @@ struct Proxy<'a> {
     upstream: String,
     hub: bool,
     base_headers: HeaderMap,
-    range: bool,
+    conditions: HeaderMap,
 }
 
 impl<'a> Proxy<'a> {
@@ -124,7 +125,14 @@ impl<'a> Proxy<'a> {
                 .eq_ignore_ascii_case(DOCKER_HUB),
             upstream,
             base_headers: base_headers(&parts.headers),
-            range: parts.headers.contains_key(RANGE),
+            conditions: if matches!(
+                parts.uri.path().rsplit('/').nth(1),
+                Some("blobs" | "manifests")
+            ) {
+                content_conditions(&parts.headers)
+            } else {
+                HeaderMap::new()
+            },
         }
     }
 
@@ -140,11 +148,11 @@ impl<'a> Proxy<'a> {
         };
         if let Some(cache) = &self.state.cache
             && (self.method == Method::GET || self.method == Method::HEAD)
-            && !self.range
             && query.is_none()
-            && let Some(hex) = blob_digest(&path)
+            && let Ok(range) = representation::range(&self.conditions)
+            && let Some(target) = cached::Target::parse(&path)
         {
-            return self.cached_blob(cache, hex, &path).await;
+            return self.cached(cache, target, range, &path).await;
         }
         let (status, mut headers, upstream) = self.fetch_content(&path, query).await?;
         if status.is_success() && query::is_pagination_path(client_path) {
@@ -231,12 +239,18 @@ impl<'a> Proxy<'a> {
         url: Url,
         token: Option<&HeaderValue>,
     ) -> reqwest::Result<reqwest::Response> {
-        let mut headers = self.base_headers.clone();
+        let mut headers = self.content_headers();
         if let Some(token) = token {
             headers.insert(AUTHORIZATION, token.clone());
         }
         self.send(&self.state.client, self.method.clone(), url, headers)
             .await
+    }
+
+    fn content_headers(&self) -> HeaderMap {
+        let mut headers = self.base_headers.clone();
+        headers.extend(self.conditions.clone());
+        headers
     }
 
     async fn send(
@@ -326,6 +340,24 @@ fn request_host(parts: &Parts) -> String {
             .map(|authority| authority.as_str().to_string())
             .unwrap_or_default(),
     }
+}
+
+fn content_conditions(client: &HeaderMap) -> HeaderMap {
+    use axum::http::header::*;
+    let mut headers = HeaderMap::new();
+    for name in [
+        RANGE,
+        IF_RANGE,
+        IF_MATCH,
+        IF_NONE_MATCH,
+        IF_MODIFIED_SINCE,
+        IF_UNMODIFIED_SINCE,
+    ] {
+        for value in client.get_all(&name) {
+            headers.append(name.clone(), value.clone());
+        }
+    }
+    headers
 }
 
 fn base_headers(client: &HeaderMap) -> HeaderMap {

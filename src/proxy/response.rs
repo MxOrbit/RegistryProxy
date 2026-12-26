@@ -50,7 +50,7 @@ impl Proxy<'_> {
                 &self.state.follow_client,
                 self.method.clone(),
                 location,
-                self.base_headers.clone(),
+                self.content_headers(),
             )
             .await?;
         let mut headers = filtered_headers(last.headers());
@@ -65,14 +65,18 @@ impl Proxy<'_> {
         headers: HeaderMap,
         upstream: reqwest::Response,
     ) -> Response {
+        let body = if self.method == Method::HEAD {
+            Body::empty()
+        } else {
+            Body::from_stream(upstream.bytes_stream())
+        };
+        self.respond(status, headers, body)
+    }
+
+    pub(super) fn respond(&self, status: StatusCode, headers: HeaderMap, body: Body) -> Response {
         let mut response = if status == StatusCode::UNAUTHORIZED {
             denied_response("upstream rejected anonymous access")
         } else {
-            let body = if self.method == Method::HEAD {
-                Body::empty()
-            } else {
-                Body::from_stream(upstream.bytes_stream())
-            };
             let mut response = Response::new(body);
             *response.status_mut() = status;
             *response.headers_mut() = headers;

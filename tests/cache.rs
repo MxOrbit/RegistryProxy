@@ -1,4 +1,8 @@
 mod common;
+#[path = "cache/manifest.rs"]
+mod manifest;
+#[path = "cache/requests.rs"]
+mod requests;
 
 use std::{
     fmt::Write as _,
@@ -26,6 +30,16 @@ use tokio::sync::{Barrier, watch};
 const HUB_HOST: &str = "registry-1.docker.io";
 const AUTH_URL: &str = "http://auth.docker.io";
 const OCTET_STREAM: &str = "application/octet-stream";
+const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+const INDEX: &str = "application/vnd.oci.image.index.v1+json";
+const TAG_PATH: &str = "/v2/nginx/manifests/latest";
+const IMAGE: &[u8] = br#"{
+  "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+  "config": {"mediaType":"application/vnd.oci.image.config.v1+json","size":2,
+             "digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"},
+  "layers": []
+}
+"#;
 const HOUR: Duration = Duration::from_secs(3600);
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -165,6 +179,16 @@ impl CacheDir {
         self.0.join("sha256").join(hex)
     }
 
+    fn manifest(&self, hex: &str) -> PathBuf {
+        self.0.join("manifests/sha256").join(hex)
+    }
+
+    fn put_manifest(&self, content_type: &str, body: &[u8], age: Duration) -> PathBuf {
+        let path = self.manifest(&sha256_hex(body));
+        write_aged(&path, &manifest_file(content_type, body), age);
+        path
+    }
+
     /// Writes `content` to `sha256/<hex>` with an mtime of `age` ago.
     fn put_blob(&self, hex: &str, content: &[u8], age: Duration) -> PathBuf {
         let path = self.blob(hex);
@@ -249,6 +273,35 @@ fn upstream_blob_path(hex: &str) -> String {
     format!("/v2/library/nginx/blobs/sha256:{hex}")
 }
 
+fn manifest_path(hex: &str) -> String {
+    format!("/v2/nginx/manifests/sha256:{hex}")
+}
+
+fn manifest_file(content_type: &str, body: &[u8]) -> Vec<u8> {
+    let metadata = serde_json::to_vec(&serde_json::json!({
+        "content_type": content_type,
+        "size_bytes": body.len(),
+    }))
+    .unwrap();
+    let mut file = b"RPMF\x01".to_vec();
+    file.extend_from_slice(&u32::try_from(metadata.len()).unwrap().to_be_bytes());
+    file.extend_from_slice(&metadata);
+    file.extend_from_slice(body);
+    file
+}
+
+fn manifest_reply(content_type: &str, body: &'static [u8]) -> Response {
+    let digest = format!("sha256:{}", sha256_hex(body));
+    reply(
+        200,
+        &[
+            ("content-type", content_type),
+            ("docker-content-digest", &digest),
+        ],
+        body,
+    )
+}
+
 fn patterned_bytes(length: usize) -> Vec<u8> {
     (0..length)
         .map(|index| u8::try_from(index % 251).unwrap())
@@ -263,12 +316,21 @@ fn header<'a>(response: &'a reqwest::Response, name: &str) -> Option<&'a str> {
 }
 
 fn assert_blob_headers(response: &reqwest::Response, hex: &str, length: usize) {
+    assert_object_headers(response, hex, length, OCTET_STREAM);
+}
+
+fn assert_object_headers(
+    response: &reqwest::Response,
+    hex: &str,
+    length: usize,
+    content_type: &str,
+) {
     let digest = format!("sha256:{hex}");
     assert_eq!(
         header(response, "content-length"),
         Some(length.to_string().as_str())
     );
-    assert_eq!(header(response, "content-type"), Some(OCTET_STREAM));
+    assert_eq!(header(response, "content-type"), Some(content_type));
     assert_eq!(
         header(response, "docker-content-digest"),
         Some(digest.as_str())
@@ -398,31 +460,6 @@ async fn head_miss_is_passed_through_and_not_cached() {
 }
 
 #[tokio::test]
-async fn range_request_bypasses_cached_blob() {
-    let dir = CacheDir::new("range-hit");
-    let blob = patterned_bytes(2000);
-    let hex = sha256_hex(&blob);
-    let cached = dir.put_blob(&hex, &blob, 2 * HOUR);
-    let before = mtime(&cached);
-    let world = World::start(&dir, &[], blob_router(&hex, b"upstream-bytes".to_vec())).await;
-
-    let response = world
-        .proxy
-        .get(&blob_path(&hex))
-        .header("Range", "bytes=0-3")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(response.text().await.unwrap(), "upstream-bytes");
-
-    assert_eq!(world.hub.count(), 1);
-    assert_eq!(world.hub.last().uri.path(), upstream_blob_path(&hex));
-    assert_eq!(fs::read(&cached).unwrap(), blob);
-    assert_eq!(mtime(&cached), before);
-}
-
-#[tokio::test]
 async fn range_request_miss_is_not_cached() {
     let dir = CacheDir::new("range-miss");
     let blob = patterned_bytes(6000);
@@ -439,6 +476,8 @@ async fn range_request_miss_is_not_cached() {
     assert_eq!(response.status(), 200);
     assert_eq!(response.bytes().await.unwrap().as_ref(), blob.as_slice());
     assert_eq!(world.hub.count(), 1);
+    assert_eq!(world.hub.last().header("range"), Some("bytes=0-"));
+    assert_eq!(world.hub.last().uri.path(), upstream_blob_path(&hex));
     eventually("tmp to be empty", || dir.tmp_is_empty()).await;
     assert!(!dir.blob(&hex).exists());
 
@@ -474,6 +513,7 @@ async fn non_canonical_blob_paths_do_not_use_the_cache() {
         assert_eq!(world.hub.last().uri.path(), upstream_path);
     }
     assert_eq!(fs::read(&cached).unwrap(), b"cached");
+    assert!(!dir.manifest(&hex).exists());
 }
 
 async fn assert_fill_and_hit(world: &World, dir: &CacheDir, blob: &[u8]) {

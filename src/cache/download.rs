@@ -308,6 +308,13 @@ impl Source {
         }
     }
 
+    pub(crate) fn into_range(mut self, range: std::ops::Range<u64>) -> Body {
+        debug_assert!(self.progress.is_none());
+        self.offset += range.start;
+        self.len = range.end - range.start;
+        self.into_body()
+    }
+
     pub(crate) fn into_body(self) -> Body {
         Body::from_stream(futures_util::stream::try_unfold(
             (self, 0),

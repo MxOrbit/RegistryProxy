@@ -10,7 +10,8 @@ use std::{
     time::Instant,
 };
 
-use tokio::task::spawn_blocking;
+use axum::body::Bytes;
+use tokio::{sync::Semaphore, task::spawn_blocking};
 use uuid::Uuid;
 
 use crate::config::CacheConfig;
@@ -19,14 +20,26 @@ use download::Flight;
 pub(crate) use download::{Join, Source, follow};
 use local::Local;
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Kind {
+    Blob,
+    Manifest,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct CacheKey {
+    pub(crate) kind: Kind,
     pub(crate) hex: String,
 }
 
 impl CacheKey {
     pub(crate) fn blob(hex: &str) -> Option<Self> {
+        Self::new(Kind::Blob, hex)
+    }
+
+    pub(crate) fn new(kind: Kind, hex: &str) -> Option<Self> {
         is_digest_hex(hex).then(|| Self {
+            kind,
             hex: hex.to_owned(),
         })
     }
@@ -36,6 +49,7 @@ pub(crate) struct Cache {
     local: Arc<Local>,
     tmp: PathBuf,
     budget: Arc<Budget>,
+    pub(crate) manifests: Arc<Semaphore>,
     fills: Mutex<HashMap<CacheKey, Flight>>,
 }
 
@@ -67,6 +81,7 @@ impl Cache {
             local: Local::open(config, &tmp)?,
             tmp,
             budget: Budget::new(config),
+            manifests: Arc::new(Semaphore::new(8)),
             fills: Mutex::new(HashMap::new()),
         }))
     }
@@ -77,6 +92,30 @@ impl Cache {
 
     pub(crate) async fn lookup(&self, key: &CacheKey) -> Lookup {
         self.local.lookup(key).await
+    }
+
+    pub(crate) fn store_manifest(
+        self: &Arc<Self>,
+        key: CacheKey,
+        content_type: String,
+        body: Bytes,
+    ) {
+        if self.is_paused() {
+            return;
+        }
+        let cache = self.clone();
+        tokio::spawn(async move {
+            let Ok(Some(_reserved)) = cache.budget.reserve(body.len() as u64 + 8201) else {
+                return;
+            };
+            if let Err(error) = cache
+                .local
+                .publish_manifest(&key, &content_type, body)
+                .await
+            {
+                tracing::warn!(%error, "failed to cache manifest");
+            }
+        });
     }
 
     fn temp_path(&self, id: Uuid) -> PathBuf {
@@ -113,7 +152,7 @@ fn clear_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
