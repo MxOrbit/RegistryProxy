@@ -59,8 +59,9 @@ jobs:
           echo '517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  kind' | sha256sum -c -
           install -m 755 kind "$RUNNER_TEMP/bin/kind"
           kind create cluster --name registryproxy --wait 120s
-          docker pull busybox:1.37.0
-          kind load docker-image --name registryproxy registryproxy:test busybox:1.37.0
+          kind load docker-image --name registryproxy registryproxy:test
+          # Pull only the node platform. kind imports Docker archives with --all-platforms.
+          docker exec registryproxy-control-plane crictl pull docker.io/library/busybox:1.37.0
       - name: Check upgrades, isolation and volume retention
         run: bash tests/chart/upgrade.sh
       - name: Delete ephemeral cluster
