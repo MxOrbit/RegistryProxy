@@ -1,7 +1,13 @@
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
+mod ha;
 mod upstream_auth;
 
+pub use ha::HaConfig;
 use upstream_auth::UpstreamAuth;
 pub(crate) use upstream_auth::UpstreamCredential;
 
@@ -50,11 +56,74 @@ impl AuthMode {
 #[derive(Clone, Debug)]
 pub struct CacheConfig {
     pub dir: PathBuf,
+    pub ha: Option<HaConfig>,
     pub temp_max_size: Option<u64>,
     pub temp_min_free: Option<u64>,
     pub threshold: Option<Threshold>,
     pub ttl: Option<Duration>,
     pub gc_interval: Duration,
+}
+
+impl CacheConfig {
+    fn from_lookup(
+        var: &impl Fn(&str) -> Option<String>,
+        port: u16,
+    ) -> Result<Option<Self>, String> {
+        let mode = var("CACHE_MODE").map(|value| value.to_ascii_lowercase());
+        let dir = var("CACHE_DIR");
+        let use_ha = match mode.as_deref() {
+            Some("none") => return Ok(None),
+            None if dir.is_none() => return Ok(None),
+            None | Some("local") => false,
+            Some("ha") => true,
+            Some(_) => return Err("invalid CACHE_MODE, expected none, local or ha".into()),
+        };
+        let dir = dir
+            .filter(|value| !value.trim().is_empty())
+            .ok_or("CACHE_DIR is required for local or ha cache mode")?;
+        let threshold = var("CACHE_GC_THRESHOLD")
+            .map(|raw| parse_threshold(&raw))
+            .transpose()?;
+        if use_ha {
+            match threshold {
+                Some(Threshold::Percent { .. }) => {
+                    return Err("CACHE_GC_THRESHOLD percentages require local cache mode".into());
+                }
+                Some(Threshold::Bytes { high, .. }) if high > i64::MAX as u64 => {
+                    return Err("CACHE_GC_THRESHOLD exceeds the HA byte range".into());
+                }
+                _ => {}
+            }
+        }
+        let temp_size = |name: &str| {
+            var(name)
+                .map(|raw| parse_size(&raw).ok_or_else(|| format!("invalid {name} {raw:?}")))
+                .transpose()
+        };
+        let interval = if use_ha {
+            ha::parse_interval
+        } else {
+            parse_duration
+        };
+        Ok(Some(Self {
+            dir: PathBuf::from(dir),
+            ha: if use_ha {
+                Some(HaConfig::from_lookup(var, port)?)
+            } else {
+                None
+            },
+            temp_max_size: temp_size("CACHE_TEMP_MAX_SIZE")?,
+            temp_min_free: temp_size("CACHE_TEMP_MIN_FREE")?,
+            threshold,
+            ttl: var("CACHE_TTL")
+                .map(|raw| interval("CACHE_TTL", &raw))
+                .transpose()?,
+            gc_interval: match var("CACHE_GC_INTERVAL") {
+                Some(raw) => interval("CACHE_GC_INTERVAL", &raw)?,
+                None => Duration::from_secs(300),
+            },
+        }))
+    }
 }
 
 /// `CACHE_GC_THRESHOLD`: collection starts above `high` and removes blobs down to `low`.
@@ -175,29 +244,7 @@ impl Config {
             .transpose()?
             .unwrap_or_default();
 
-        let temp_size = |name: &str| {
-            var(name)
-                .map(|raw| parse_size(&raw).ok_or_else(|| format!("invalid {name} {raw:?}")))
-                .transpose()
-        };
-        let cache = match var("CACHE_DIR") {
-            None => None,
-            Some(dir) => Some(CacheConfig {
-                dir: PathBuf::from(dir),
-                temp_max_size: temp_size("CACHE_TEMP_MAX_SIZE")?,
-                temp_min_free: temp_size("CACHE_TEMP_MIN_FREE")?,
-                threshold: var("CACHE_GC_THRESHOLD")
-                    .map(|raw| parse_threshold(&raw))
-                    .transpose()?,
-                ttl: var("CACHE_TTL")
-                    .map(|raw| parse_duration("CACHE_TTL", &raw))
-                    .transpose()?,
-                gc_interval: match var("CACHE_GC_INTERVAL") {
-                    Some(raw) => parse_duration("CACHE_GC_INTERVAL", &raw)?,
-                    None => Duration::from_secs(300),
-                },
-            }),
-        };
+        let cache = CacheConfig::from_lookup(&var, port)?;
 
         Ok(Config {
             port,
@@ -282,6 +329,49 @@ impl Config {
     }
 }
 
+pub(crate) fn valid_origin(value: &str) -> bool {
+    http_origin(value).is_some_and(|url| url.scheme() == "http")
+}
+
+fn http_origin(value: &str) -> Option<reqwest::Url> {
+    let (scheme, authority) = value.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    if authority.is_empty()
+        || authority.contains(['/', '\\', '@', '?', '#', '*', '%'])
+        || authority.ends_with(':')
+        || value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    let url = reqwest::Url::parse(value).ok()?;
+    if url.port() == Some(0) {
+        return None;
+    }
+    let host = url.host_str()?;
+    if !host.starts_with('[') {
+        let host = host.strip_suffix('.').unwrap_or(host);
+        if host.len() > 253 || !host.split('.').all(valid_host_label) {
+            return None;
+        }
+    }
+    Some(url)
+}
+
+fn valid_host_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
 fn validate_host(name: &str, value: &str) -> Result<(), String> {
     if value.contains(['/', '\\', '@', '?', '#'])
         || value.chars().any(char::is_whitespace)
@@ -363,6 +453,7 @@ fn parse_duration(name: &str, raw: &str) -> Result<Duration, String> {
         .and_then(|count| count.checked_mul(unit_secs))
         .filter(|&secs| secs > 0)
         .map(Duration::from_secs)
+        .filter(|duration| Instant::now().checked_add(*duration).is_some())
         .ok_or_else(invalid)
 }
 
@@ -439,6 +530,7 @@ mod tests {
             .cache
             .unwrap();
         assert_eq!(cache.dir, PathBuf::from("/var/cache/registry"));
+        assert!(cache.ha.is_none());
         assert_eq!(cache.temp_max_size, None);
         assert_eq!(cache.temp_min_free, None);
         assert_eq!(cache.threshold, None);
@@ -465,6 +557,56 @@ mod tests {
         assert_eq!(cache.gc_interval, Duration::from_secs(30));
 
         assert!(config(&[("CACHE_TTL", "bogus")]).unwrap().cache.is_none());
+    }
+
+    #[test]
+    fn cache_mode_selects_only_the_requested_settings() {
+        let disabled = config(&[
+            ("CACHE_MODE", "none"),
+            ("CACHE_DIR", "/cache"),
+            ("CACHE_GC_THRESHOLD", "bogus"),
+            ("CACHE_TEMP_MAX_SIZE", "bad"),
+            ("INTERNAL_PORT", "0"),
+        ])
+        .unwrap();
+        assert!(disabled.cache.is_none());
+        for mode in ["", "local"] {
+            let cache = config(&[
+                ("CACHE_MODE", mode),
+                ("CACHE_DIR", "/cache"),
+                ("CACHE_GC_THRESHOLD", "80%:90%"),
+                ("CACHE_RECONCILE_INTERVAL", "bad"),
+                ("DATABASE_URL", "bad"),
+                ("INTERNAL_PORT", "3000"),
+            ])
+            .unwrap()
+            .cache
+            .unwrap();
+            assert!(cache.ha.is_none());
+            assert!(matches!(cache.threshold, Some(Threshold::Percent { .. })));
+        }
+        for mode in ["local", "ha"] {
+            let error = config(&[("CACHE_MODE", mode)]).unwrap_err();
+            assert!(error.contains("CACHE_DIR"));
+        }
+        assert!(
+            config(&[("CACHE_MODE", "shared")])
+                .unwrap_err()
+                .contains("CACHE_MODE")
+        );
+    }
+
+    #[test]
+    fn legacy_public_port_parsing_is_preserved_outside_ha() {
+        for mode in ["", "none", "local"] {
+            for (raw, expected) in [("0", 0), (" +80 ", 80), ("65535", 65535)] {
+                let parsed =
+                    config(&[("PORT", raw), ("CACHE_MODE", mode), ("CACHE_DIR", "/cache")])
+                        .unwrap();
+                assert_eq!(parsed.port, expected);
+            }
+        }
+        assert_eq!(config(&[("PORT", "0")]).unwrap().port, 0);
     }
 
     #[test]
@@ -559,6 +701,9 @@ mod tests {
             "0",
             "0:10",
             "10:0",
+            "2Gi:1Gi",
+            "16777216Ti",
+            "1:18446744073709551616",
             "95%:90%",
             "90%:100Gi",
             "100Gi:95%",

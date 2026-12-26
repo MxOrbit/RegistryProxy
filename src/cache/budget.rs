@@ -98,6 +98,7 @@ mod tests {
     fn budget(max_size: Option<u64>, min_free: Option<u64>) -> Arc<Budget> {
         Budget::new(&CacheConfig {
             dir: PathBuf::from("/cache"),
+            ha: None,
             temp_max_size: max_size,
             temp_min_free: min_free,
             threshold: None,

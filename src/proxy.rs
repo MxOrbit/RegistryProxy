@@ -1,4 +1,5 @@
 mod cached;
+pub(crate) use cached::object_headers;
 mod pagination;
 mod query;
 mod representation;

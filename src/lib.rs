@@ -12,7 +12,11 @@ use axum::{
 mod auth;
 mod cache;
 pub mod config;
+mod internal;
 mod proxy;
+mod server;
+
+pub use server::serve;
 
 use cache::Cache;
 use config::AuthMode;

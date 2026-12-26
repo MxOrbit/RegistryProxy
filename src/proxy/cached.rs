@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use axum::{
     body::{Body, Bytes},
@@ -19,7 +19,10 @@ use super::{
     Proxy, UpstreamError, blob_digest, repository,
     representation::{ByteRange, accepts},
 };
-use crate::cache::{self, Cache, CacheKey, Join, Kind, Lookup, Source};
+use crate::cache::{
+    self, Cache, CacheKey, Join, Kind, Lookup, Source,
+    ha::{Object, ReadError, Remote},
+};
 
 const MAX_MANIFEST: usize = 8 * 1024 * 1024;
 const DIGEST: &str = "docker-content-digest";
@@ -74,21 +77,28 @@ impl Proxy<'_> {
             return self.bypass(path).await;
         }
         if let Target::Digest(key) = &target {
-            match cache.lookup(key).await {
-                Lookup::Hit(source) => {
-                    if key.kind == Kind::Manifest
-                        && !source
-                            .content_type
-                            .to_str()
-                            .is_ok_and(|value| accepts(&self.base_headers, value))
-                    {
+            for attempt in 0..2 {
+                match cache.lookup(key).await {
+                    Lookup::Hit(source) => {
+                        if self.compatible(key, &source.content_type) {
+                            debug!(kind=?key.kind,digest=key.hex,"cache hit");
+                            return Ok(self.hit(key, source, range));
+                        }
                         return self.bypass(path).await;
                     }
-                    debug!(kind=?key.kind,digest=key.hex,"cache hit");
-                    return Ok(self.hit(key, source, range));
+                    Lookup::Remote(Remote::Object(object)) => {
+                        match self.shared(cache, &object, range).await {
+                            Ok(response) => return Ok(response),
+                            Err(ReadError::Missing) if attempt == 0 => continue,
+                            Err(_) => return self.bypass(path).await,
+                        }
+                    }
+                    Lookup::Miss => {
+                        debug!(kind=?key.kind,digest=key.hex,"cache miss");
+                        break;
+                    }
+                    _ => return self.bypass(path).await,
                 }
-                Lookup::Unusable => return self.bypass(path).await,
-                Lookup::Miss => debug!(kind=?key.kind,digest=key.hex,"cache miss"),
             }
         }
         if self.method != Method::GET || range.is_some() || cache.is_paused() {
@@ -107,27 +117,49 @@ impl Proxy<'_> {
         key: CacheKey,
         path: &str,
     ) -> Result<Response, UpstreamError> {
-        let filler = match cache.join(&key) {
-            Join::Owner(filler) => filler,
-            Join::Follower(progress) => {
-                debug!(digest = key.hex, "cache join");
-                return match cache::follow(progress).await? {
-                    Some(source) => Ok(self.hit(&key, source, None)),
-                    None => self.bypass(path).await,
-                };
+        let mut retry = true;
+        let filler = loop {
+            let next = match cache.join(&key) {
+                Join::Bypass => return self.bypass(path).await,
+                Join::Owner(mut filler) => match filler.prepare().await {
+                    Lookup::Miss => break filler,
+                    other => other,
+                },
+                Join::Follower(progress) => {
+                    debug!(digest = key.hex, "cache join");
+                    cache::follow(progress).await?
+                }
+            };
+            match next {
+                Lookup::Hit(source) => return Ok(self.hit(&key, source, None)),
+                Lookup::Remote(Remote::Object(object)) => {
+                    match self.shared(cache, &object, None).await {
+                        Ok(response) => return Ok(response),
+                        Err(ReadError::Unavailable) => return self.bypass(path).await,
+                        Err(ReadError::Missing) => {}
+                    }
+                }
+                Lookup::Remote(Remote::Peer { owner, id }) if retry => {
+                    let ha = cache.ha().expect("shared cache");
+                    if let Some((len, response)) =
+                        crate::internal::fetch(ha, &key, &owner, id).await
+                    {
+                        let headers = object_headers(
+                            &key,
+                            len,
+                            HeaderValue::from_static("application/octet-stream"),
+                        );
+                        return Ok(self.client_response(StatusCode::OK, headers, response));
+                    }
+                }
+                Lookup::Retry => {}
+                _ => return self.bypass(path).await,
             }
-        };
-        match cache.lookup(&key).await {
-            Lookup::Hit(source) => {
-                filler.complete(&source);
-                return Ok(self.hit(&key, source, None));
-            }
-            Lookup::Unusable => {
-                drop(filler);
+            if !retry {
                 return self.bypass(path).await;
             }
-            Lookup::Miss => {}
-        }
+            retry = false;
+        };
         let (status, headers, upstream) = self.fetch_content(path, None).await?;
         if status == StatusCode::OK
             && identity(&headers)
@@ -148,26 +180,72 @@ impl Proxy<'_> {
         Ok(self.client_response(status, headers, upstream))
     }
 
+    fn compatible(&self, key: &CacheKey, content_type: &HeaderValue) -> bool {
+        key.kind == Kind::Blob
+            || content_type
+                .to_str()
+                .is_ok_and(|value| accepts(&self.base_headers, value))
+    }
+
     fn hit(&self, key: &CacheKey, source: Source, range: Option<ByteRange>) -> Response {
-        let total = source.len;
-        let mut headers = object_headers(key, total, source.content_type.clone());
-        let (status, body) = if self.method == Method::HEAD {
-            (StatusCode::OK, Body::empty())
-        } else if let Some(range) = range {
-            if let Some(interval) = range.resolve(total) {
-                let value = format!("bytes {}-{}/{total}", interval.start, interval.end - 1);
-                headers.insert(CONTENT_RANGE, value.parse().unwrap());
-                headers.insert(CONTENT_LENGTH, (interval.end - interval.start).into());
-                (StatusCode::PARTIAL_CONTENT, source.into_range(interval))
-            } else {
-                headers.insert(CONTENT_RANGE, format!("bytes */{total}").parse().unwrap());
-                headers.insert(CONTENT_LENGTH, 0u64.into());
-                (StatusCode::RANGE_NOT_SATISFIABLE, Body::empty())
-            }
-        } else {
-            (StatusCode::OK, source.into_body())
+        let (status, headers, read) =
+            self.response_parts(key, source.len, &source.content_type, range);
+        let body = match read {
+            Some(interval) if range.is_some() => source.into_range(interval),
+            Some(_) => source.into_body(),
+            None => Body::empty(),
         };
         self.respond(status, headers, body)
+    }
+
+    async fn shared(
+        &self,
+        cache: &Cache,
+        object: &Object,
+        range: Option<ByteRange>,
+    ) -> Result<Response, ReadError> {
+        if !self.compatible(&object.key, &object.content_type) {
+            return Err(ReadError::Unavailable);
+        }
+        let (status, headers, read) =
+            self.response_parts(&object.key, object.len, &object.content_type, range);
+        let body = if let Some(interval) = read {
+            cache
+                .ha()
+                .expect("shared cache")
+                .get(object, range.map(|_| interval))
+                .await?
+        } else {
+            Body::empty()
+        };
+        debug!(object_id=%object.id,kind=object.key.kind.as_str(),"cache hit");
+        Ok(self.respond(status, headers, body))
+    }
+
+    fn response_parts(
+        &self,
+        key: &CacheKey,
+        total: u64,
+        content_type: &HeaderValue,
+        range: Option<ByteRange>,
+    ) -> (StatusCode, HeaderMap, Option<Range<u64>>) {
+        let mut headers = object_headers(key, total, content_type.clone());
+        if self.method == Method::HEAD {
+            return (StatusCode::OK, headers, None);
+        }
+        let Some(range) = range else {
+            return (StatusCode::OK, headers, Some(0..total));
+        };
+        if let Some(interval) = range.resolve(total) {
+            let value = format!("bytes {}-{}/{total}", interval.start, interval.end - 1);
+            headers.insert(CONTENT_RANGE, value.parse().unwrap());
+            headers.insert(CONTENT_LENGTH, (interval.end - interval.start).into());
+            (StatusCode::PARTIAL_CONTENT, headers, Some(interval))
+        } else {
+            headers.insert(CONTENT_RANGE, format!("bytes */{total}").parse().unwrap());
+            headers.insert(CONTENT_LENGTH, 0u64.into());
+            (StatusCode::RANGE_NOT_SATISFIABLE, headers, None)
+        }
     }
 
     async fn manifest(
@@ -217,7 +295,7 @@ impl Proxy<'_> {
             return Ok(self.client_response(status, headers, upstream));
         };
         let mut buffer = ManifestBuffer {
-            bytes: Vec::with_capacity(length.unwrap_or(0) as usize),
+            bytes: Vec::with_capacity(length.map_or(8192, |len| len as usize)),
             _permit: permit,
         };
         while let Some(chunk) = upstream
@@ -229,6 +307,10 @@ impl Proxy<'_> {
                 let prefix = futures_util::stream::iter([Ok(Bytes::from_owner(buffer)), Ok(chunk)]);
                 let body = Body::from_stream(prefix.chain(upstream.bytes_stream()));
                 return Ok(self.respond(status, headers, body));
+            }
+            if buffer.bytes.len() + chunk.len() > buffer.bytes.capacity() {
+                let desired = (buffer.bytes.len() + chunk.len()).next_power_of_two();
+                buffer.bytes.reserve_exact(desired - buffer.bytes.len());
             }
             buffer.bytes.extend_from_slice(&chunk);
         }

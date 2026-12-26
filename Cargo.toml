@@ -7,6 +7,14 @@ license = "Apache-2.0"
 repository = "https://github.com/MxOrbit/RegistryProxy"
 publish = false
 
+[features]
+ha-integration = []
+
+[[example]]
+name = "ha-runner"
+path = "tests/ha/runner.rs"
+required-features = ["ha-integration"]
+
 [dependencies]
 aws-config = { version = "1.15.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-s3 = { version = "1.167.0", default-features = false, features = ["default-https-client", "rt-tokio"] }

@@ -1,5 +1,6 @@
 mod budget;
 mod download;
+pub(crate) mod ha;
 mod local;
 
 use std::{
@@ -45,16 +46,24 @@ impl CacheKey {
     }
 }
 
+enum Backend {
+    Local(Arc<Local>),
+    Ha(Arc<ha::Ha>),
+}
+
 pub(crate) struct Cache {
-    local: Arc<Local>,
+    backend: Backend,
     tmp: PathBuf,
     budget: Arc<Budget>,
     pub(crate) manifests: Arc<Semaphore>,
     fills: Mutex<HashMap<CacheKey, Flight>>,
+    slots: Arc<Semaphore>,
 }
 
 pub(crate) enum Lookup {
     Hit(Source),
+    Remote(ha::Remote),
+    Retry,
     Miss,
     Unusable,
 }
@@ -76,22 +85,44 @@ impl Cache {
             ));
         }
         let tmp = config.dir.join("tmp");
-        prepare_tmp(&tmp).map_err(|err| format!("CACHE_DIR {}: {err}", config.dir.display()))?;
+        prepare_tmp(&tmp, config.ha.is_some())
+            .map_err(|err| format!("CACHE_DIR {}: {err}", config.dir.display()))?;
         Ok(Arc::new(Self {
-            local: Local::open(config, &tmp)?,
+            backend: match &config.ha {
+                Some(ha) => Backend::Ha(ha::Ha::new(ha)?),
+                None => Backend::Local(Local::open(config, &tmp)?),
+            },
             tmp,
             budget: Budget::new(config),
             manifests: Arc::new(Semaphore::new(8)),
             fills: Mutex::new(HashMap::new()),
+            slots: Arc::new(Semaphore::new(128)),
         }))
     }
 
+    pub(crate) fn ha(&self) -> Option<&Arc<ha::Ha>> {
+        match &self.backend {
+            Backend::Ha(ha) => Some(ha),
+            Backend::Local(_) => None,
+        }
+    }
+
     pub(crate) fn is_paused(&self) -> bool {
-        self.local.is_paused()
+        matches!(&self.backend, Backend::Local(local) if local.is_paused())
+    }
+
+    fn write_error(&self, reason: &str) {
+        match &self.backend {
+            Backend::Local(local) => local.pause(reason),
+            Backend::Ha(_) => tracing::warn!(reason, "temporary file failure"),
+        }
     }
 
     pub(crate) async fn lookup(&self, key: &CacheKey) -> Lookup {
-        self.local.lookup(key).await
+        match &self.backend {
+            Backend::Local(local) => local.lookup(key).await,
+            Backend::Ha(ha) => ha.lookup(key).await,
+        }
     }
 
     pub(crate) fn store_manifest(
@@ -105,14 +136,14 @@ impl Cache {
         }
         let cache = self.clone();
         tokio::spawn(async move {
+            let local = match &cache.backend {
+                Backend::Ha(ha) => return ha.persist_manifest(key, &content_type, body).await,
+                Backend::Local(local) => local,
+            };
             let Ok(Some(_reserved)) = cache.budget.reserve(body.len() as u64 + 8201) else {
                 return;
             };
-            if let Err(error) = cache
-                .local
-                .publish_manifest(&key, &content_type, body)
-                .await
-            {
+            if let Err(error) = local.publish_manifest(&key, &content_type, body).await {
                 tracing::warn!(%error, "failed to cache manifest");
             }
         });
@@ -123,12 +154,12 @@ impl Cache {
     }
 }
 
-fn prepare_tmp(tmp: &Path) -> io::Result<()> {
+fn prepare_tmp(tmp: &Path, ha: bool) -> io::Result<()> {
     fs::create_dir_all(tmp)?;
     if !fs::symlink_metadata(tmp)?.is_dir() {
         return Err(io::Error::other("tmp must be a directory, not a symlink"));
     }
-    clear_dir(tmp)
+    clear_dir(tmp, ha)
 }
 
 async fn blocking<T: Send + 'static>(
@@ -139,10 +170,20 @@ async fn blocking<T: Send + 'static>(
         .unwrap_or_else(|err| Err(io::Error::other(err)))
 }
 
-fn clear_dir(dir: &Path) -> io::Result<()> {
+fn clear_dir(dir: &Path, ha: bool) -> io::Result<()> {
     for item in fs::read_dir(dir)? {
         let item = item?;
         let path = item.path();
+        if ha
+            && (!item.file_type()?.is_file()
+                || !item
+                    .file_name()
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("rp-"))
+                    .is_some_and(|id| Uuid::try_parse(id).is_ok_and(|uuid| uuid.to_string() == id)))
+        {
+            continue;
+        }
         if item.file_type()?.is_dir() {
             fs::remove_dir_all(&path)?;
         } else {

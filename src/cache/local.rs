@@ -463,6 +463,7 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         let config = CacheConfig {
             dir,
+            ha: None,
             temp_max_size: None,
             temp_min_free: None,
             threshold: None,

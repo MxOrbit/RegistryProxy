@@ -15,7 +15,12 @@ use tokio::sync::watch;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use super::{Cache, CacheKey, blocking, budget::Reservation, hex};
+use super::{
+    Backend, Cache, CacheKey, Lookup, blocking,
+    budget::Reservation,
+    ha::{Lease, Remote},
+    hex,
+};
 
 const READ_CHUNK: u64 = 256 * 1024;
 
@@ -52,6 +57,8 @@ pub(crate) struct Progress {
     readable: u64,
     verified: bool,
     failed: bool,
+    corrupt: bool,
+    remote: Option<Remote>,
 }
 
 pub(super) struct Flight {
@@ -60,6 +67,7 @@ pub(super) struct Flight {
 }
 
 pub(crate) enum Join {
+    Bypass,
     Owner(Filler),
     Follower(watch::Receiver<Progress>),
 }
@@ -70,14 +78,32 @@ pub(crate) struct Filler {
     id: Uuid,
     progress: watch::Sender<Progress>,
     tmp: Option<PathBuf>,
+    lease: Option<Lease>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Cache {
+    pub(super) fn forget(&self, key: &CacheKey, id: Uuid) {
+        let mut fills = self.fills.lock().unwrap();
+        if fills.get(key).is_some_and(|flight| flight.id == id) {
+            fills.remove(key);
+        }
+    }
+
+    pub(crate) fn internal(&self, key: &CacheKey, id: Uuid) -> Option<watch::Receiver<Progress>> {
+        let fills = self.fills.lock().unwrap();
+        let flight = fills.get(key)?;
+        (flight.id == id).then(|| flight.progress.subscribe())
+    }
+
     pub(crate) fn join(self: &Arc<Self>, key: &CacheKey) -> Join {
         let mut fills = self.fills.lock().unwrap();
         if let Some(flight) = fills.get(key) {
             return Join::Follower(flight.progress.subscribe());
         }
+        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+            return Join::Bypass;
+        };
         let id = Uuid::new_v4();
         let (progress, _) = watch::channel(Progress::default());
         fills.insert(
@@ -93,12 +119,39 @@ impl Cache {
             id,
             progress,
             tmp: None,
+            lease: None,
+            _slot: slot,
         })
     }
 }
 
 impl Filler {
-    pub(crate) fn complete(self, source: &Source) {
+    pub(crate) async fn prepare(&mut self) -> Lookup {
+        if let Some(ha) = self.cache.ha() {
+            return match ha
+                .compete(&self.key, self.id, Arc::downgrade(&self.cache))
+                .await
+            {
+                Ok(lease) => {
+                    self.lease = Some(lease);
+                    Lookup::Miss
+                }
+                Err(Lookup::Remote(remote)) => {
+                    self.progress
+                        .send_modify(|state| state.remote = Some(remote.clone()));
+                    Lookup::Remote(remote)
+                }
+                Err(other) => other,
+            };
+        }
+        let result = self.cache.lookup(&self.key).await;
+        if let Lookup::Hit(source) = &result {
+            self.complete(source);
+        }
+        result
+    }
+
+    fn complete(&self, source: &Source) {
         self.progress.send_modify(|state| {
             state.handle = Some(source.handle.clone());
             state.len = source.len;
@@ -120,10 +173,13 @@ impl Filler {
                 .is_some()
                 || hex(digest::digest(&digest::SHA256, b"").as_ref()) != self.key.hex)
         {
-            self.progress.send_modify(|state| state.failed = true);
+            self.progress.send_modify(|state| {
+                state.failed = true;
+                state.corrupt = true;
+            });
             return Err(io::Error::other("invalid empty blob"));
         }
-        if self.cache.is_paused() {
+        if self.cache.is_paused() || self.lease.as_ref().is_some_and(|lease| !lease.valid()) {
             return Ok(Err(upstream));
         }
         let reservation = match self.cache.budget.reserve(len) {
@@ -147,8 +203,7 @@ impl Filler {
             Ok(file) => file,
             Err(error) => {
                 self.cache
-                    .local
-                    .pause(&format!("failed to create temporary file: {error}"));
+                    .write_error(&format!("failed to create temporary file: {error}"));
                 return Ok(Err(upstream));
             }
         };
@@ -167,24 +222,43 @@ impl Filler {
         Ok(Ok(source))
     }
 
-    async fn download(self, mut upstream: reqwest::Response, handle: Arc<DiskFile>, len: u64) {
+    async fn download(mut self, upstream: reqwest::Response, handle: Arc<DiskFile>, len: u64) {
+        if let Some(lease) = self.lease.take() {
+            let ha = self.cache.ha().expect("lease requires HA");
+            let source = Source::growing(handle.clone(), len, self.progress.subscribe());
+            let transfer = async {
+                if !self.transfer(upstream, handle, len).await {
+                    self.progress.send_modify(|state| state.failed = true);
+                }
+            };
+            tokio::join!(transfer, ha.persist_blob(&self.key, self.id, source, lease));
+        } else if self.transfer(upstream, handle.clone(), len).await {
+            self.publish(handle, len).await;
+        }
+    }
+
+    async fn transfer(
+        &self,
+        mut upstream: reqwest::Response,
+        handle: Arc<DiskFile>,
+        len: u64,
+    ) -> bool {
         let mut hasher = digest::Context::new(&digest::SHA256);
         let mut written = 0;
         while written < len {
             let Ok(Some(chunk)) = upstream.chunk().await else {
-                return;
+                return false;
             };
             let size = chunk.len() as u64;
             if size > len - written {
-                return;
+                return false;
             }
             hasher.update(&chunk);
             let writer = handle.clone();
             if let Err(error) = blocking(move || writer.file.write_all_at(&chunk, written)).await {
                 self.cache
-                    .local
-                    .pause(&format!("failed to write cache file: {error}"));
-                return;
+                    .write_error(&format!("failed to write cache file: {error}"));
+                return false;
             }
             written += size;
             if let Some(reservation) = handle.reservation.lock().unwrap().as_mut() {
@@ -196,22 +270,26 @@ impl Filler {
         if (len > 0 && !matches!(upstream.chunk().await, Ok(None)))
             || hex(hasher.finish().as_ref()) != self.key.hex
         {
+            self.progress.send_modify(|state| state.corrupt = true);
             warn!(object_id=%self.id, "blob integrity check failed");
-            return;
+            return false;
         }
         self.progress.send_modify(|state| {
             state.readable = len;
             state.verified = true;
         });
-        self.publish(handle, len).await;
+        true
     }
 
     async fn publish(mut self, handle: Arc<DiskFile>, len: u64) {
+        let Backend::Local(local) = &self.cache.backend else {
+            return;
+        };
         let writer = handle.clone();
         let result = async {
             blocking(move || writer.file.sync_all()).await?;
             let tmp = self.tmp.as_ref().expect("accepted download");
-            self.cache.local.publish(&self.key, tmp, len).await
+            local.publish(&self.key, tmp, len).await
         }
         .await;
         match result {
@@ -221,22 +299,14 @@ impl Filler {
             }
             Err(error) => self
                 .cache
-                .local
-                .pause(&format!("failed to publish blob: {error}")),
+                .write_error(&format!("failed to publish blob: {error}")),
         }
     }
 }
 
 impl Drop for Filler {
     fn drop(&mut self) {
-        let mut fills = self.cache.fills.lock().unwrap();
-        if fills
-            .get(&self.key)
-            .is_some_and(|flight| flight.id == self.id)
-        {
-            fills.remove(&self.key);
-        }
-        drop(fills);
+        self.cache.forget(&self.key, self.id);
         self.progress.send_modify(|state| {
             if state.handle.is_some() && !state.verified {
                 state.failed = true;
@@ -251,17 +321,23 @@ impl Drop for Filler {
     }
 }
 
-pub(crate) async fn follow(mut progress: watch::Receiver<Progress>) -> io::Result<Option<Source>> {
+pub(crate) async fn follow(mut progress: watch::Receiver<Progress>) -> io::Result<Lookup> {
     loop {
         let state = progress.borrow_and_update().clone();
+        if state.corrupt {
+            return Err(io::Error::other("blob integrity check failed"));
+        }
         if state.failed {
-            return Err(io::Error::other("blob download failed"));
+            return Ok(Lookup::Unusable);
+        }
+        if let Some(remote) = state.remote {
+            return Ok(Lookup::Remote(remote));
         }
         if let Some(handle) = state.handle {
-            return Ok(Some(Source::growing(handle, state.len, progress)));
+            return Ok(Lookup::Hit(Source::growing(handle, state.len, progress)));
         }
         if progress.changed().await.is_err() {
-            return Ok(None);
+            return Ok(Lookup::Unusable);
         }
     }
 }
@@ -308,6 +384,20 @@ impl Source {
         }
     }
 
+    pub(crate) async fn wait_for(&mut self, end: u64) -> io::Result<()> {
+        if end > self.len {
+            return Err(io::Error::other("out of range"));
+        }
+        if end > 0 {
+            self.available(end - 1).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn read_at(&self, offset: u64, size: usize) -> io::Result<Bytes> {
+        self.handle.read(self.offset + offset, size).await
+    }
+
     pub(crate) fn into_range(mut self, range: std::ops::Range<u64>) -> Body {
         debug_assert!(self.progress.is_none());
         self.offset += range.start;
@@ -337,7 +427,7 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, cache::Lookup};
+    use crate::Config;
 
     fn setup() -> (Arc<Cache>, CacheKey, PathBuf) {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
@@ -358,23 +448,45 @@ mod tests {
         assert!(matches!(cache.lookup(&key).await, Lookup::Miss));
         let tmp = cache.temp_path(Uuid::new_v4());
         fs::write(&tmp, b"abc").unwrap();
-        cache.local.publish(&key, &tmp, 3).await.unwrap();
-        let Join::Owner(owner) = cache.join(&key) else {
+        let Backend::Local(local) = &cache.backend else {
+            panic!()
+        };
+        local.publish(&key, &tmp, 3).await.unwrap();
+        let Join::Owner(mut owner) = cache.join(&key) else {
             panic!()
         };
         let Join::Follower(waiter) = cache.join(&key) else {
             panic!()
         };
-        let Lookup::Hit(source) = cache.lookup(&key).await else {
+        let Lookup::Hit(_) = cache.lookup(&key).await else {
             panic!()
         };
-        owner.complete(&source);
-        let joined = follow(waiter).await.unwrap().unwrap();
+        assert!(matches!(owner.prepare().await, Lookup::Hit(_)));
+        drop(owner);
+        let Lookup::Hit(joined) = follow(waiter).await.unwrap() else {
+            panic!()
+        };
         assert_eq!(
             axum::body::to_bytes(joined.into_body(), 3).await.unwrap(),
             "abc"
         );
         assert!(cache.fills.lock().unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn saturated_fill_slots_still_allow_followers() {
+        let (cache, key, dir) = setup();
+        let Join::Owner(owner) = cache.join(&key) else {
+            panic!()
+        };
+        let slots = cache.slots.try_acquire_many(127).unwrap();
+        assert!(matches!(cache.join(&key), Join::Follower(_)));
+        let next = CacheKey::blob(&"c".repeat(64)).unwrap();
+        assert!(matches!(cache.join(&next), Join::Bypass));
+        drop(owner);
+        assert!(matches!(cache.join(&next), Join::Owner(_)));
+        drop(slots);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -395,7 +507,9 @@ mod tests {
             state.handle = Some(handle.clone());
             state.len = 3;
         });
-        let reader = follow(owner.progress.subscribe()).await.unwrap().unwrap();
+        let Lookup::Hit(reader) = follow(owner.progress.subscribe()).await.unwrap() else {
+            panic!()
+        };
         let upstream = axum::http::Response::new(reqwest::Body::from("abc")).into();
         owner.download(upstream, handle, 3).await;
         assert!(!tmp.exists());
