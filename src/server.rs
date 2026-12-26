@@ -26,6 +26,23 @@ pub async fn serve_with_client_options(
         );
     }
     let upstream = config.upstream.clone();
+    if let Some(bridge) = &config.bridge {
+        for (index, group) in bridge.groups.iter().enumerate() {
+            for endpoint in &group.endpoints {
+                info!(
+                    group = index,
+                    endpoint = endpoint.address,
+                    authenticated = endpoint.authorization.is_some(),
+                    "configured bridge endpoint"
+                );
+            }
+        }
+        info!(
+            budget_s = bridge.retry_budget.as_secs(),
+            cooldown_s = bridge.cooldown.as_secs(),
+            "bridge enabled"
+        );
+    }
     let cache_dir = config.cache.as_ref().map(|cache| cache.dir.clone());
 
     let state = match AppState::with_client_options(config, customize) {

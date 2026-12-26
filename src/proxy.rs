@@ -1,6 +1,7 @@
 mod cached;
 pub(crate) use cached::object_headers;
 mod pagination;
+pub(crate) mod protocol;
 mod query;
 mod representation;
 mod response;
@@ -32,6 +33,7 @@ use crate::{
     config::{DOCKER_HUB, UpstreamCredential},
 };
 
+use protocol::Source;
 pub(crate) use token::TokenCache;
 
 pub(crate) async fn handle(State(state): State<AppState>, req: Request) -> Response {
@@ -53,8 +55,11 @@ pub(crate) async fn handle(State(state): State<AppState>, req: Request) -> Respo
         return invalid_target_response();
     };
     let host = request_host(&parts);
+    if state.config.bridge.is_some() && parts.headers.contains_key(protocol::HOP) {
+        return Source::Proxy.mark(bad_gateway_response("bridge loop rejected".into()));
+    }
     let Ok(upstream) = state.config.resolve_upstream(client_query, Some(&host)) else {
-        return denied_response("upstream registry not allowed");
+        return Source::Unsupported.mark(denied_response("upstream registry not allowed"));
     };
     if ping {
         return registry_ping(&parts.method);
@@ -72,14 +77,18 @@ pub(crate) async fn handle(State(state): State<AppState>, req: Request) -> Respo
         debug!(method=%parts.method,status=response.status().as_u16(),bytes,elapsed_ms=started.elapsed().as_millis(),"response headers ready");
     }
     match result {
-        Ok(response) => response,
+        Ok(response) => Source::Origin.mark(response),
         Err(UpstreamError::InvalidTarget) => invalid_target_response(),
         Err(UpstreamError::AccessDenied(reason)) => {
             warn!(
                 upstream = proxy.upstream,
                 "upstream authentication failed: {reason}"
             );
-            denied_response(reason)
+            Source::Origin.mark(denied_response(reason))
+        }
+        Err(UpstreamError::Transport) => {
+            warn!(upstream = proxy.upstream, "registry transport failed");
+            Source::Transport.mark(bad_gateway_response("upstream request failed".into()))
         }
         Err(UpstreamError::Failed(message)) => {
             warn!(
@@ -87,13 +96,14 @@ pub(crate) async fn handle(State(state): State<AppState>, req: Request) -> Respo
                 upstream = proxy.upstream,
                 "upstream request failed"
             );
-            bad_gateway_response(message)
+            Source::Proxy.mark(bad_gateway_response(message))
         }
     }
 }
 
 #[derive(Clone, Debug)]
 enum UpstreamError {
+    Transport,
     /// The request path or query is unsupported; answered with `400`.
     InvalidTarget,
     /// The configured upstream identity cannot access the resource; answered with `403`.
@@ -178,6 +188,22 @@ impl<'a> Proxy<'a> {
 
     /// Requests a registry resource with a proxy-owned upstream identity.
     async fn fetch_content(
+        &self,
+        path: &str,
+        query: Option<&str>,
+    ) -> Result<(StatusCode, HeaderMap, reqwest::Response), UpstreamError> {
+        if self.state.config.bridge.is_some() {
+            return Err(UpstreamError::Failed("bridge unavailable".into()));
+        }
+        self.fetch_direct(path, query)
+            .await
+            .map_err(|error| match error {
+                UpstreamError::Failed(_) => UpstreamError::Transport,
+                other => other,
+            })
+    }
+
+    async fn fetch_direct(
         &self,
         path: &str,
         query: Option<&str>,

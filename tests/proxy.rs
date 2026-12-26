@@ -179,6 +179,87 @@ fn closed_addr() -> SocketAddr {
         .unwrap()
 }
 
+#[tokio::test]
+async fn bridge_result_comes_from_the_processing_stage() {
+    const HOP: &str = "x-registryproxy-bridge";
+    const RESULT: &str = "x-registryproxy-result";
+    let world = World::start(
+        &[
+            ("AUTH_MODE", "basic"),
+            ("AUTH_USER", "client"),
+            ("AUTH_PASS", "pass"),
+        ],
+        Mocks {
+            hub: canned(
+                401,
+                &[(HOP, "1"), (RESULT, "entry"), ("www-authenticate", "Basic")],
+                "private",
+            ),
+            quay: canned(503, &[(HOP, "1"), (RESULT, "unsupported")], "busy"),
+            auth: token_router("upstream"),
+            ..Mocks::default()
+        },
+    )
+    .await;
+    let get = |path| {
+        world
+            .proxy
+            .get(path)
+            .header(HOP, "1")
+            .header(RESULT, "entry")
+    };
+    let entry = get("/v2/_catalog").send().await.unwrap();
+    assert_eq!(entry.status(), 401);
+    assert_eq!(entry.headers()[RESULT], "entry");
+    for (path, status, result) in [
+        ("/v2/_catalog?ns=other.test", 403, "unsupported"),
+        ("/v2/_catalog", 403, "origin"),
+        ("/v2/_catalog?ns=quay.io", 503, "origin"),
+        ("/v2/_catalog?unknown=1", 400, "request"),
+    ] {
+        let response = get(path)
+            .basic_auth("client", Some("pass"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers().get_all(RESULT).iter().count(), 1);
+        assert_eq!(response.headers()[RESULT], result);
+        assert!(!response.headers().contains_key(HOP));
+        assert!(!response.headers().contains_key("www-authenticate"));
+        assert!(!response.text().await.unwrap().contains("private"));
+    }
+    let ordinary = world
+        .proxy
+        .get("/v2/_catalog?ns=quay.io")
+        .basic_auth("client", Some("pass"))
+        .send()
+        .await
+        .unwrap();
+    assert!(!ordinary.headers().contains_key(RESULT));
+    assert!(!ordinary.headers().contains_key(HOP));
+    assert_eq!(world.upstream_request_count(), 3);
+    for request in world
+        .hub
+        .requests()
+        .into_iter()
+        .chain(world.quay.requests())
+    {
+        for name in [RESULT, HOP, "authorization"] {
+            assert!(request.header(name).is_none());
+        }
+    }
+    let proxy = spawn_proxy(test_config(&[]), &[(HUB_HOST, closed_addr())]).await;
+    let response = proxy
+        .get("/v2/_catalog")
+        .header(HOP, "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 502);
+    assert_eq!(response.headers()[RESULT], "transport");
+}
+
 fn query_pairs(recorded: &Recorded) -> Vec<(String, String)> {
     let query = recorded.uri.query().unwrap_or("");
     form_urlencoded::parse(query.as_bytes())

@@ -136,6 +136,7 @@ pub fn router(state: AppState) -> Router {
         .layer(from_fn_with_state(state.clone(), block_user_agent))
         .layer(from_fn_with_state(state.clone(), auth::basic_auth))
         .layer(from_fn_with_state(state.clone(), admit))
+        .layer(from_fn_with_state(state.clone(), proxy::protocol::classify))
         .with_state(state.clone());
 
     Router::new()
@@ -170,7 +171,7 @@ async fn admit(State(state): State<AppState>, req: Request, next: Next) -> Respo
     let mut response = if let Some(start) = state.drain_started.get()
         && accepted.is_none_or(|time| time >= *start)
     {
-        StatusCode::SERVICE_UNAVAILABLE.into_response()
+        proxy::protocol::Source::Proxy.mark(StatusCode::SERVICE_UNAVAILABLE.into_response())
     } else {
         next.run(req).await
     };
@@ -199,7 +200,7 @@ async fn block_user_agent(State(state): State<AppState>, req: Request, next: Nex
         .iter()
         .any(|blocked| user_agent.contains(blocked.as_str()))
     {
-        return StatusCode::NOT_FOUND.into_response();
+        return proxy::protocol::Source::Entry.mark(StatusCode::NOT_FOUND.into_response());
     }
     next.run(req).await
 }

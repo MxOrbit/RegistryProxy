@@ -31,17 +31,19 @@ pub(crate) async fn basic_auth(
         .get(header::AUTHORIZATION)
         .is_some_and(|value| bool::from(value.as_bytes().ct_eq(expected)));
     if !authorized {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Basic realm=\"Registry Proxy\""),
-            )],
-            Json(json!({
-                "errors": [{ "code": "UNAUTHORIZED", "message": "authentication required" }]
-            })),
-        )
-            .into_response();
+        return crate::proxy::protocol::Source::Entry.mark(
+            (
+                StatusCode::UNAUTHORIZED,
+                [(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("Basic realm=\"Registry Proxy\""),
+                )],
+                Json(json!({
+                    "errors": [{ "code": "UNAUTHORIZED", "message": "authentication required" }]
+                })),
+            )
+                .into_response(),
+        );
     }
 
     req.headers_mut().remove(header::AUTHORIZATION);

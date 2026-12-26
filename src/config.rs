@@ -4,9 +4,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod bridge;
 mod ha;
 mod upstream_auth;
 
+pub(crate) use bridge::{BridgeConfig, BridgeGroup};
 pub use ha::HaConfig;
 use upstream_auth::UpstreamAuth;
 pub(crate) use upstream_auth::UpstreamCredential;
@@ -145,6 +147,7 @@ pub struct Config {
     pub auth_url: String,
     pub auth: AuthMode,
     upstream_auth: UpstreamAuth,
+    pub(crate) bridge: Option<BridgeConfig>,
     pub cache: Option<CacheConfig>,
     /// Scheme used to reach upstream registries. Always `https` in production;
     /// integration tests switch it to `http` to talk to local mock servers.
@@ -156,8 +159,8 @@ impl Config {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
 
-    /// Builds the configuration from a variable lookup. Empty values count as unset,
-    /// matching the `process.env.X || default` semantics of the original service.
+    /// Legacy variables treat empty values as unset. Explicit Bridge inputs
+    /// must be valid even when the corresponding variable is empty.
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let var = |name: &str| get(name).filter(|value| !value.is_empty());
 
@@ -175,8 +178,20 @@ impl Config {
             Some(other) => return Err(format!("invalid MODE {other:?}, expected single or route")),
         };
 
-        let upstream = var("UPSTREAM").unwrap_or_else(|| DOCKER_HUB.to_string());
-        validate_host("UPSTREAM", &upstream)?;
+        let bridge = BridgeConfig::from_lookup(&get)?;
+        let registry = |name: &str, value: String| {
+            if bridge.is_some() {
+                bridge::registry(&value)
+                    .ok_or_else(|| format!("{name} must be a registry host with an optional port"))
+            } else {
+                validate_host(name, &value)?;
+                Ok(value)
+            }
+        };
+        let upstream = registry(
+            "UPSTREAM",
+            var("UPSTREAM").unwrap_or_else(|| DOCKER_HUB.to_string()),
+        )?;
 
         let mut routes: BTreeMap<String, String> = DEFAULT_ROUTES
             .iter()
@@ -192,8 +207,8 @@ impl Config {
                 let host = host
                     .as_str()
                     .ok_or_else(|| format!("ROUTES[{prefix:?}] must be a string"))?;
-                validate_host(&format!("ROUTES[{prefix:?}]"), host)?;
-                routes.insert(prefix.to_ascii_lowercase(), host.to_string());
+                let host = registry(&format!("ROUTES[{prefix:?}]"), host.to_owned())?;
+                routes.insert(prefix.to_ascii_lowercase(), host);
             }
         }
 
@@ -255,6 +270,7 @@ impl Config {
             auth_url,
             auth,
             upstream_auth,
+            bridge,
             cache,
             upstream_scheme: "https".to_string(),
         })
@@ -272,7 +288,7 @@ impl Config {
     ///
     /// Order: `ns` query parameter, then (route mode only) the first label of the
     /// `hubhost` query parameter or the request host, then `UPSTREAM`.
-    /// Returns `Err(ns)` when `ns` names a registry outside the configured set.
+    /// In Bridge mode even a configured route or fallback needs a matching group.
     pub fn resolve_upstream(
         &self,
         query: Option<&str>,
@@ -288,20 +304,21 @@ impl Config {
             }
         }
 
-        if let Some(ns) = ns.filter(|value| !value.is_empty()) {
-            let target = if ns.eq_ignore_ascii_case("docker.io") {
-                DOCKER_HUB.to_string()
+        let target = if let Some(ns) = ns.filter(|value| !value.is_empty()) {
+            if self.bridge.is_some() {
+                bridge::registry(&ns).ok_or("invalid registry host")?
             } else {
-                ns.to_ascii_lowercase()
-            };
-            return if self.is_allowed_upstream(&target) {
-                Ok(target)
-            } else {
-                Err(ns)
-            };
-        }
-
-        if self.mode == Mode::Route {
+                let target = if ns.eq_ignore_ascii_case("docker.io") {
+                    DOCKER_HUB.to_string()
+                } else {
+                    ns.to_ascii_lowercase()
+                };
+                return self
+                    .is_allowed_upstream(&target)
+                    .then_some(target)
+                    .ok_or(ns);
+            }
+        } else if self.mode == Mode::Route {
             let hostname = match hubhost.filter(|value| !value.is_empty()) {
                 Some(value) => value,
                 None => hostname(host.unwrap_or("")).to_string(),
@@ -311,12 +328,24 @@ impl Config {
                 .next()
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if let Some(target) = self.routes.get(&prefix) {
-                return Ok(target.clone());
-            }
-        }
+            self.routes.get(&prefix).unwrap_or(&self.upstream).clone()
+        } else {
+            self.upstream.clone()
+        };
 
-        Ok(self.upstream.clone())
+        if self.bridge.is_some() && self.bridge_groups(&target).next().is_none() {
+            return Err("no matching bridge group".into());
+        }
+        Ok(target)
+    }
+
+    /// Iterate in declaration order using the canonical result of `resolve_upstream`.
+    pub(crate) fn bridge_groups(&self, upstream: &str) -> impl Iterator<Item = &BridgeGroup> {
+        let allowed = self.is_allowed_upstream(upstream);
+        self.bridge
+            .iter()
+            .flat_map(|bridge| &bridge.groups)
+            .filter(move |group| group.matches(upstream, allowed))
     }
 
     pub fn is_allowed_upstream(&self, host: &str) -> bool {
@@ -469,7 +498,7 @@ fn hostname(host: &str) -> &str {
 mod tests {
     use super::*;
 
-    fn config(vars: &[(&str, &str)]) -> Result<Config, String> {
+    pub(super) fn config(vars: &[(&str, &str)]) -> Result<Config, String> {
         Config::from_lookup(|name| {
             vars.iter()
                 .find(|(key, _)| *key == name)
@@ -489,6 +518,7 @@ mod tests {
         assert_eq!(config.routes.len(), DEFAULT_ROUTES.len());
         assert_eq!(config.upstream_scheme, "https");
         assert!(config.cache.is_none());
+        assert!(config.bridge.is_none());
         assert!(!config.has_upstream_auth());
     }
 

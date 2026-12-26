@@ -36,9 +36,8 @@ impl UpstreamAuth {
     }
 
     fn parse(raw: &str) -> Result<Self, &'static str> {
-        let mut input = raw;
         let mut entries = BTreeMap::new();
-        read_json_object(&mut input, |authority, input| {
+        read_credentials(raw, |authority, input| {
             let origin = HttpsOrigin::parse_authority(&authority)
                 .ok_or("expected a registry host with an optional port as the key")?;
             let std::collections::btree_map::Entry::Vacant(entry) = entries.entry(origin) else {
@@ -47,14 +46,22 @@ impl UpstreamAuth {
             entry.insert(UpstreamCredential::parse(input)?);
             Ok(())
         })?;
-        if !trim_json_space(input).is_empty() {
-            return Err(INVALID_JSON);
-        }
         Ok(Self(entries))
     }
 }
 
 const INVALID_JSON: &str = "expected one JSON object of registry credentials";
+
+pub(super) fn read_credentials(
+    mut raw: &str,
+    read_member: impl FnMut(String, &mut &str) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    read_json_object(&mut raw, read_member)?;
+    if !trim_json_space(raw).is_empty() {
+        return Err(INVALID_JSON);
+    }
+    Ok(())
+}
 
 fn trim_json_space(input: &str) -> &str {
     input.trim_start_matches([' ', '\t', '\n', '\r'])
@@ -108,18 +115,7 @@ pub(crate) struct UpstreamCredential {
 
 impl UpstreamCredential {
     fn parse(input: &mut &str) -> Result<Self, &'static str> {
-        let mut fields = Map::new();
-        read_json_object(input, |name, input| {
-            if fields.insert(name, read_json_value(input)?).is_some() {
-                return Err("duplicate field in a credential object");
-            }
-            Ok(())
-        })?;
-        let identity = credential_field(fields.remove("username"))
-            .filter(|name| !name.contains(':'))
-            .ok_or("username must be a nonempty string without colons or control characters")?;
-        let password = credential_field(fields.remove("password"))
-            .ok_or("password must be a nonempty string without control characters")?;
+        let (identity, authorization, mut fields) = read_basic_credential(input)?;
         let trusted_realms = match fields.remove("trustedrealms") {
             None => Vec::new(),
             Some(Value::Array(realms)) => realms
@@ -137,9 +133,6 @@ impl UpstreamCredential {
             return Err("unexpected field in a credential object");
         }
 
-        let mut authorization = HeaderValue::from_bytes(&expected_header(&identity, &password))
-            .map_err(|_| "could not build the upstream Basic authorization header")?;
-        authorization.set_sensitive(true);
         Ok(Self {
             authorization,
             identity,
@@ -166,6 +159,27 @@ impl UpstreamCredential {
     }
 }
 
+pub(super) fn read_basic_credential(
+    input: &mut &str,
+) -> Result<(String, HeaderValue, Map<String, Value>), &'static str> {
+    let mut fields = Map::new();
+    read_json_object(input, |name, input| {
+        if fields.insert(name, read_json_value(input)?).is_some() {
+            return Err("duplicate field in a credential object");
+        }
+        Ok(())
+    })?;
+    let identity = credential_field(fields.remove("username"))
+        .filter(|name| !name.contains(':'))
+        .ok_or("username must be a nonempty string without colons or control characters")?;
+    let password = credential_field(fields.remove("password"))
+        .ok_or("password must be a nonempty string without control characters")?;
+    let mut authorization = HeaderValue::from_bytes(&expected_header(&identity, &password))
+        .map_err(|_| "could not build the Basic authorization header")?;
+    authorization.set_sensitive(true);
+    Ok((identity, authorization, fields))
+}
+
 fn credential_field(value: Option<Value>) -> Option<String> {
     match value {
         Some(Value::String(value))
@@ -178,7 +192,7 @@ fn credential_field(value: Option<Value>) -> Option<String> {
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct HttpsOrigin {
+pub(super) struct HttpsOrigin {
     host: String,
     port: u16,
 }
@@ -192,7 +206,15 @@ impl HttpsOrigin {
         Self::parse_authority(authority.strip_suffix('/').unwrap_or(authority))
     }
 
-    fn parse_authority(authority: &str) -> Option<Self> {
+    pub(super) fn authority(self) -> String {
+        if self.port == 443 {
+            self.host
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    pub(super) fn parse_authority(authority: &str) -> Option<Self> {
         // Reject syntax that URL parsing can discard or normalize away, including
         // empty userinfo, percent escapes and a port separator without a port.
         if authority.contains(['/', '\\', '@', '?', '#', '*', '%'])
