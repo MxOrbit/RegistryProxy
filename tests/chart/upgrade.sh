@@ -51,6 +51,26 @@ spec:
       command: ["sh", "-ec"]
       args:
         - |
+          # Rollout completion can precede Service routing updates.
+          expect_http() {
+            url="http://$name:3000\$1"
+            for attempt in 1 2 3; do
+              echo "GET \$url (attempt \$attempt)"
+              if response=\$(wget -T 2 -S -O /dev/null "\$url" 2>&1); then
+                [ "\$2" = 200 ] && return 0
+                echo "Expected HTTP \$2, got a successful response"
+                return 1
+              fi
+              echo "\$response"
+              case "\$response" in
+                *" 401 "*) [ "\$2" = 401 ] && return 0; return 1 ;;
+                *" 503 "*) ;;
+                *"HTTP/"*) return 1 ;;
+              esac
+              [ "\$attempt" = 3 ] || sleep 1
+            done
+            return 1
+          }
           $command
       volumeMounts:
         - {name: data, mountPath: /cache}
@@ -58,8 +78,14 @@ spec:
     - name: data
       $volume
 YAML
-  k wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$pod" --timeout=40s ||
-    { k logs "$pod"; return 1; }
+  # A failed client never reaches Succeeded. Wait for either exit status.
+  local exit_code='{.status.containerStatuses[0].state.terminated.exitCode}'
+  if ! k wait "pod/$pod" --for="jsonpath=$exit_code" --timeout=40s ||
+      [[ $(k get "pod/$pod" -o "jsonpath=$exit_code") != 0 ]]; then
+    k logs "$pod" || true
+    k get endpointslices -l "kubernetes.io/service-name=$name" -o yaml
+    return 1
+  fi
 }
 
 smoke() {
@@ -76,7 +102,7 @@ smoke() {
     local request="printf 'GET /readyz HTTP/1.0\\r\\n\\r\\n'"
     check="$request | nc -w 5 $peer 3000 | grep -q '200 OK' && ! $request | nc -w 3 $peer 8081"
   fi
-  client "$phase" "wget -T 5 -O /dev/null http://$name:3000/healthz && wget -T 5 -O /dev/null http://$name:3000/readyz && $check"
+  client "$phase" "expect_http /healthz 200 && expect_http /readyz 200 && $check"
 }
 
 release() {
@@ -122,7 +148,7 @@ for mode in none local ha; do
       k create secret generic upstream-auth --from-literal='registries.json={"example.org":{"username":"test","password":"dummy"}}'
       k create secret generic bridge-auth --from-literal='credentials.json={"mirror":{"username":"test","password":"dummy"}}'
       args+=(-f "$chart/examples/authentication.yaml" -f "$chart/examples/bridge.yaml")
-      check="wget -T 5 -S -O /dev/null http://$name:3000/v2/ 2>&1 | grep -q '401'"
+      check="expect_http /v2/ 401"
       ;;
     local)
       volume="persistentVolumeClaim: {claimName: $name}"
