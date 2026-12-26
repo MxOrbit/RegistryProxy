@@ -7,7 +7,7 @@ signals when data is waiting. Use hit.wait(timeout). For a per-flow offset,
 give the flow its own gate.
 
 For F04 use Gate(host, port, pg=True) with SSL and GSS encryption disabled
-from startup. Arm drop_commit() before the target transaction commits.
+from startup. Arm drop_commit(object_id) before INSERT RETURNING object_id.
 Its event signals the matching connection closed without forwarding the
 COMMIT CommandComplete frame. Other connections and retries pass through.
 """
@@ -130,17 +130,18 @@ class Gate:
             self._pause.release.set()
             self._pause = None
 
-    def drop_commit(self):
-        """Drop the next plaintext PG COMMIT success and return its Event."""
+    def drop_commit(self, object_id):
+        """Drop COMMIT only on the transaction returning this publication UUID."""
         if not self._pg:
             raise ValueError("drop_commit requires pg=True")
-        return self._call(self._arm_commit)
+        return self._call(self._arm_commit, object_id)
 
-    async def _arm_commit(self):
+    async def _arm_commit(self, object_id):
         if self._commit is not None:
             raise RuntimeError("COMMIT drop already armed")
-        self._commit = threading.Event()
-        return self._commit
+        event = threading.Event()
+        self._commit = (object_id.bytes, event)
+        return event
 
     def _accept(self, reader, writer):
         if self._server is None:
@@ -184,16 +185,30 @@ class Gate:
             upstream.transport.abort()
 
     async def _pg_response(self, backend, downstream):
+        publication = None
         while True:
             header = await backend.readexactly(5)
             remaining = int.from_bytes(header[1:], "big") - 4
             if remaining < 0:
                 raise ConnectionError("invalid PostgreSQL frame length")
-            if header[:1] == b"C" and remaining == 7:
+            if header[:1] == b"D" and remaining == 22:
+                # SQLx returns one binary UUID: column count, byte length, value.
+                row = await backend.readexactly(remaining)
+                if self._commit and row == b"\x00\x01\x00\x00\x00\x10" + self._commit[0]:
+                    publication = self._commit
+                header += row
+                remaining = 0
+            elif header[:1] == b"Z" and remaining == 1:
+                state = await backend.readexactly(remaining)
+                if state == b"I":
+                    publication = None
+                header += state
+                remaining = 0
+            elif header[:1] == b"C" and remaining == 7:
                 tag = await backend.readexactly(remaining)
-                if tag == b"COMMIT\0" and self._commit is not None:
-                    dropped, self._commit = self._commit, None
-                    return dropped
+                if tag == b"COMMIT\0" and publication is not None and publication is self._commit:
+                    self._commit = None
+                    return publication[1]
                 header += tag
                 remaining = 0
             await self._forward("response", downstream, header)

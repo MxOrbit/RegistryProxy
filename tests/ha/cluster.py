@@ -370,7 +370,10 @@ def commit_loss():
                           AND held.mode = 'RowExclusiveLock' AND held.granted
                     """).fetchall(), "publication never blocked after lease DELETE")
                     check(len(waiting) == 1, f"unexpected publishing backends {waiting}")
-                    dropped = gate.drop_commit()
+                    dropped = gate.drop_commit(object_id)
+                    with psycopg.connect(url, connect_timeout=5) as unrelated:
+                        unrelated.execute("SELECT 1")
+                    check(not dropped.is_set(), "unrelated COMMIT consumed publication fault")
                 check(dropped.wait(TIMEOUT), "publication COMMIT response was not dropped")
                 blob.log(f"backend={waiting[0][0]} dropped COMMIT UUID={object_id}")
                 blob.finish(route, streams)
