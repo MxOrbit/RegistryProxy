@@ -16,6 +16,7 @@ const MAX_RETRY: Duration = Duration::from_secs(600);
 pub(super) struct Route {
     pub endpoint: String,
     pub registry: String,
+    pub declared: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -31,6 +32,7 @@ pub(super) struct Health {
     routes: LruCache<Route, Failure>,
     // Ordinary pressure must never evict a live Retry-After.
     limits: HashMap<Route, Instant>,
+    declared_limits: HashMap<Route, Instant>,
     overflow: HashMap<String, Instant>,
 }
 
@@ -49,15 +51,19 @@ impl Health {
             endpoints: HashMap::new(),
             routes: LruCache::new(NonZeroUsize::new(ROUTE_LIMIT).unwrap()),
             limits: HashMap::new(),
+            declared_limits: HashMap::new(),
             overflow: HashMap::new(),
         }
     }
 
     pub fn eligibility(&self, route: &Route, now: Instant) -> Eligibility {
-        let until = self
-            .limits
-            .get(route)
-            .max(self.overflow.get(&route.endpoint));
+        let until = if route.declared {
+            self.declared_limits.get(route)
+        } else {
+            self.limits
+                .get(route)
+                .max(self.overflow.get(&route.endpoint))
+        };
         if let Some(&end) = until
             && end > now
         {
@@ -132,6 +138,17 @@ impl Health {
     pub fn limit(&mut self, route: &Route, delay: Duration) {
         let now = Instant::now();
         let until = now + delay;
+        if route.declared {
+            let end = self.declared_limits.entry(route.clone()).or_insert(until);
+            *end = (*end).max(until);
+            debug!(
+                endpoint = route.endpoint,
+                registry = route.registry,
+                wait_ms = (*end - now).as_millis(),
+                "bridge rate limited"
+            );
+            return;
+        }
         if self.limits.len() >= ROUTE_LIMIT && !self.limits.contains_key(route) {
             self.limits.retain(|_, end| *end > now);
             if self.limits.len() >= ROUTE_LIMIT {
@@ -141,7 +158,7 @@ impl Health {
                 *end = (*end).max(until);
                 warn!(
                     endpoint = route.endpoint,
-                    "bridge rate limit capacity reached"
+                    "bridge wildcard rate limit capacity reached"
                 );
                 return;
             }
@@ -184,6 +201,7 @@ mod tests {
         Route {
             endpoint: "proxy.test".into(),
             registry: format!("host-{index}.test"),
+            declared: false,
         }
     }
 
@@ -235,6 +253,16 @@ mod tests {
         }
         assert_eq!(health.limits.len(), ROUTE_LIMIT);
         assert_eq!(health.overflow.len(), 1);
+        let hub = Route {
+            declared: true,
+            registry: "registry-1.docker.io".into(),
+            ..route(0)
+        };
+        assert!(health.begin(&hub).is_some());
+        health.limit(&hub, Duration::from_secs(5));
+        assert!(health.begin(&hub).is_none());
+        advance(Duration::from_secs(5)).await;
+        assert!(health.begin(&hub).is_some());
         assert!(health.begin(&route(ROUTE_LIMIT)).is_none());
         advance(Duration::from_secs(50)).await;
         health.limit(&route(ROUTE_LIMIT + 1), Duration::from_secs(20));

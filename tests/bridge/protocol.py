@@ -1,6 +1,7 @@
 """Exercise one-hop provenance, loop handling and identity isolation over TLS."""
 
 import json
+from time import monotonic
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -104,7 +105,62 @@ def isolation():
         print("PASS ignored redirects, untrusted markers, challenges and secrets; third=0")
 
 
+def origin_stall():
+    names = ["ghcr.io", "registry-1.docker.io"]
+    with Lab() as lab, Fixture(extra_sans=names) as f:
+        sources = [f.source("first"), f.source("second")]
+        peers = []
+        for source in sources:
+            source.add(CATALOG, b"ok")
+            app = lab.start(CACHE_MODE="none", TEST_CA=str(f.ca),
+                            TEST_RESOLVE=json.dumps(dict.fromkeys(names, source.address)))
+            peers.append(f.endpoint("AB"[len(peers)], app.url))
+        client = lab.start(CACHE_MODE="none", TEST_CA=str(f.ca),
+                           BRIDGE_CONFIG=groups(*(peer.address for peer in peers)))
+        gate = sources[0].add(CATALOG, b"ok", pause_at="headers")
+        start = monotonic()
+        try:
+            assert f.request(client, CATALOG + "?ns=docker.io", timeout=20)[2] == b"ok"
+            assert gate.paused.is_set()
+        finally:
+            gate.resume.set()
+        sources[0].add(CATALOG, b"ok")
+        assert f.request(client, CATALOG + "?ns=ghcr.io")[2] == b"ok"
+        order = [r["endpoint"] for r in f.trace]
+        print("origin stall", round(monotonic() - start, 3), order, flush=True)
+        assert order == ["A", "first", "B", "second", "A", "first"]
+
+
+def origin_errors():
+    names = ["ghcr.io", "quay.io"]
+    with Lab() as lab, Fixture(extra_sans=names) as f:
+        first, second = f.source("first"), f.source("second")
+        peers = []
+        for source in [first, second]:
+            app = lab.start(CACHE_MODE="local", TEST_CA=str(f.ca),
+                            TEST_RESOLVE=json.dumps(dict.fromkeys(names, source.address)))
+            peers.append(f.endpoint("AB"[len(peers)], app.url))
+        client = lab.start(CACHE_MODE="none", TEST_CA=str(f.ca), UPSTREAM="ghcr.io",
+                           BRIDGE_CONFIG=groups(*(peer.address for peer in peers)))
+        path = "/v2/example/image/manifests/latest"
+        error = b'{"errors":[{"code":"MANIFEST_UNKNOWN"}]}'
+        first.add(path, error, {"Content-Type": "application/json", RESULT: "unsupported"}, 404)
+        code, headers, data = f.request(client, path)
+        assert (code, headers["Content-Type"], data) == (404, "application/json", error)
+        assert RESULT not in headers
+        first.add(path, b"corrupt", {"Content-Type": "application/json",
+                                     "Docker-Content-Digest": "sha256:" + "0" * 64})
+        second.add(path, b"ok")
+        assert f.request(client, path)[2] == b"ok"
+        first.add(path, b"other")
+        assert f.request(client, path + "?ns=quay.io")[2] == b"other"
+        assert [r["endpoint"] for r in f.trace if r["endpoint"] in "AB"] == list("AABA")
+        print("PASS OCI error preserved, corrupt manifest failure scoped to registry")
+
+
 if __name__ == "__main__":
     provenance()
     loops()
     isolation()
+    origin_errors()
+    origin_stall()

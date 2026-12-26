@@ -127,7 +127,9 @@ impl Proxy<'_> {
                 },
                 Join::Follower(progress) => {
                     debug!(digest = key.hex, "cache join");
-                    cache::follow(progress).await?
+                    cache::follow(progress)
+                        .await
+                        .map_err(|_| UpstreamError::Transport)?
                 }
             };
             match next {
@@ -167,10 +169,16 @@ impl Proxy<'_> {
             && let Some(length) =
                 declared_length(&headers).filter(|value| i64::try_from(*value).is_ok())
         {
-            return Ok(match filler.start(length, upstream).await? {
-                Ok(source) => self.hit(&key, source, None),
-                Err(upstream) => self.client_response(status, headers, upstream),
-            });
+            return Ok(
+                match filler
+                    .start(length, upstream)
+                    .await
+                    .map_err(|_| UpstreamError::Transport)?
+                {
+                    Ok(source) => self.hit(&key, source, None),
+                    Err(upstream) => self.client_response(status, headers, upstream),
+                },
+            );
         }
         Ok(self.client_response(status, headers, upstream))
     }
@@ -287,7 +295,7 @@ impl Proxy<'_> {
         if let (Some(expected), Some(actual)) = (&requested, &advertised)
             && expected != actual
         {
-            return Err(UpstreamError::Failed("conflicting manifest digest".into()));
+            return Err(UpstreamError::Transport);
         }
         let Some(key) = requested.or(advertised) else {
             return Ok(self.client_response(status, headers, upstream));
@@ -302,7 +310,7 @@ impl Proxy<'_> {
         while let Some(chunk) = upstream
             .chunk()
             .await
-            .map_err(|error| error.without_url())?
+            .map_err(|_| UpstreamError::Transport)?
         {
             if chunk.len() > MAX_MANIFEST - buffer.bytes.len() {
                 let prefix = futures_util::stream::iter([Ok(Bytes::from_owner(buffer)), Ok(chunk)]);
@@ -319,9 +327,7 @@ impl Proxy<'_> {
         if length.is_some_and(|len| len != body.len() as u64)
             || cache::hex(digest::digest(&digest::SHA256, &body).as_ref()) != key.hex
         {
-            return Err(UpstreamError::Failed(
-                "manifest integrity check failed".into(),
-            ));
+            return Err(UpstreamError::Transport);
         }
         cache.store_manifest(key, content_type.to_owned(), body.clone());
         Ok(self.respond(status, headers, Body::from(body)))

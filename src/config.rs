@@ -156,6 +156,16 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Result<Self, String> {
+        for name in [
+            "BRIDGE_CONFIG",
+            "BRIDGE_CONFIG_FILE",
+            "BRIDGE_AUTH",
+            "BRIDGE_AUTH_FILE",
+        ] {
+            if matches!(std::env::var(name), Err(std::env::VarError::NotUnicode(_))) {
+                return Err(format!("{name} must be valid UTF-8"));
+            }
+        }
         Self::from_lookup(|name| std::env::var(name).ok())
     }
 

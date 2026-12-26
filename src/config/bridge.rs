@@ -133,6 +133,12 @@ pub(super) fn registry(value: &str) -> Option<String> {
 }
 
 impl BridgeConfig {
+    pub(crate) fn declares(&self, registry: &str) -> bool {
+        self.groups.iter().any(|group| {
+            matches!(&group.registries, Registries::Exact(hosts) if hosts.contains(registry))
+        })
+    }
+
     pub(super) fn from_lookup(
         get: &impl Fn(&str) -> Option<String>,
     ) -> Result<Option<Self>, String> {

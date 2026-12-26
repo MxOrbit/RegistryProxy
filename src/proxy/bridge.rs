@@ -69,6 +69,12 @@ impl Bridge {
     // in a later group, and only actual attempts consume its address.
     fn candidates<'a>(&self, proxy: &'a Proxy<'_>) -> Vec<Candidate<'a>> {
         let mut candidates = Vec::new();
+        let config = &proxy.state.config;
+        let declared = config.is_allowed_upstream(&proxy.upstream)
+            || config
+                .bridge
+                .as_ref()
+                .is_some_and(|b| b.declares(&proxy.upstream));
         for (group, settings) in proxy
             .state
             .config
@@ -82,6 +88,7 @@ impl Bridge {
                     route: Route {
                         endpoint: peer.address.clone(),
                         registry: proxy.upstream.clone(),
+                        declared,
                     },
                     eligibility: Eligibility::Ready,
                 });
@@ -181,7 +188,9 @@ impl Bridge {
                         "bridge transport failed"
                     );
                     unsupported_only = false;
-                    self.health.lock().unwrap().cool(route, true);
+                    // The connection timeout is shorter than the header deadline.
+                    // A peer waiting on a slow registry must not lose other routes.
+                    self.health.lock().unwrap().cool(route, result.is_ok());
                     continue;
                 }
             };
@@ -216,13 +225,14 @@ impl Bridge {
                     } else {
                         health.cool(route, false);
                     }
-                    last = Some(status);
+                    // Retain at most one unopened origin response for exhaustion.
+                    last = Some((response, route));
                 }
                 Action::Unsupported | Action::Denied => {
                     if action == Action::Unsupported {
                         self.health.lock().unwrap().cool(route, false);
                     } else {
-                        last = Some(status);
+                        last = Some((response, route));
                     }
                     debug!(group, endpoint, "bridge skip group");
                     skip = Some(group);
@@ -236,11 +246,14 @@ impl Bridge {
             warn!(attempts = tried.len(), "bridge budget exhausted");
             return Err(UpstreamError::Bridge(StatusCode::GATEWAY_TIMEOUT, None));
         }
-        let status = last.unwrap_or(if unsupported_only && !tried.is_empty() {
+        if let Some((response, route)) = last {
+            return Ok(self.selected(response, route));
+        }
+        let status = if unsupported_only && !tried.is_empty() {
             StatusCode::FORBIDDEN
         } else {
             StatusCode::BAD_GATEWAY
-        });
+        };
         Err(UpstreamError::Bridge(status, None))
     }
 
@@ -282,7 +295,7 @@ impl Bridge {
                     registry = route.registry,
                     "bridge body interrupted"
                 );
-                health.lock().unwrap().cool(&route, true);
+                health.lock().unwrap().cool(&route, false);
             }
         });
         let upstream = builder.body(reqwest::Body::wrap_stream(stream)).unwrap();
