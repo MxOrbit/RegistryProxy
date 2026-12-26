@@ -34,8 +34,9 @@ RUN rustup target add \
       aarch64-unknown-linux-musl
 
 COPY Cargo.toml Cargo.lock ./
-COPY src ./src
 RUN cargo fetch --locked
+
+COPY src ./src
 
 ENV CARGO_TARGET_DIR=/target
 

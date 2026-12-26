@@ -61,7 +61,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: {{ .Chart.Name }}
-          image: {{ printf "%s:%s" .Values.image.repository (toString .Values.image.tag) | quote }}
+          image: {{ printf "%s:%s" .Values.image.repository (toString .Values.image.tag | default .Chart.AppVersion) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           {{- if and $ha (semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version) }}
           lifecycle:

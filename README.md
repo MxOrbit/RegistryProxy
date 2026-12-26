@@ -142,7 +142,7 @@ registry 键使用 `host[:port]`，按规范化后的主机名和 HTTPS 端口�
 
 按摘要请求已完成的对象时，代理可以响应 GET、HEAD 和单段字节范围，Manifest 还需匹配客户端的 `Accept`。越界范围返回 416。未命中的 HEAD、Range 请求，以及多段范围和条件请求均转发上游。同一 Blob 的并发冷请求共享一次下载，晚加入的客户端可立即从头读取。
 
-**共享缓存的客户端必须属于同一信任域。** 缓存只按类型和 digest 区分对象。能访问代理的客户端只要知道摘要，就可能跨仓库、跨上游读取已缓存的内容，命中时会跳过上游鉴权。权限边界不同的客户端应使用独立的代理入口和缓存存储。缩小权限时请按[撤权](#撤权)步骤处理。
+**共享缓存的客户端必须属于同一信任域。** 缓存只按类型和 digest 区分对象。能访问代理的客户端只要知道摘要，就可能跨仓库、跨上游读取已缓存的内容，命中时会跳过上游鉴权。权限边界不同的客户端应使用独立的代理入口和缓存存储。
 
 每进程最多同时填充 128 个 Blob，达到上限后仍可加入已有下载，其他请求直接透传。已接纳的下载在所有客户端断开后仍会完成。代理在校验长度和摘要后才交付最后一个字节，校验失败时客户端需要重试。
 
@@ -228,16 +228,18 @@ done
 
 ## Kubernetes 部署
 
-在仓库根目录使用 [Helm Chart](charts/registryproxy)。默认 `cache.mode=none`，运行单副本 Deployment。按需设置 `image.repository` 和 `image.tag` 指向已发布的镜像版本。
+从 GHCR 安装或升级 Helm Chart。默认使用最新稳定版 Chart，运行单副本 Deployment，`cache.mode=none`。
 
 ```bash
-helm upgrade --install registryproxy ./charts/registryproxy
+helm upgrade --install registryproxy oci://ghcr.io/mxorbit/charts/registryproxy
 ```
+
+指定版本时加上 `--version X.Y.Z`。Chart 版本对应去掉 `v` 前缀的 Git 标签，默认拉取 `mmx233/registry-proxy:vX.Y.Z`。可通过 `image.repository` 和 `image.tag` 覆盖镜像。
 
 使用本地缓存时，必须指定已有的独占可写 PVC。将 `registry-cache` 替换为 PVC 名称，Chart 使用单副本和 `Recreate` 策略。
 
 ```bash
-helm upgrade --install registryproxy ./charts/registryproxy \
+helm upgrade --install registryproxy oci://ghcr.io/mxorbit/charts/registryproxy \
   --set cache.mode=local --set cache.local.existingClaim=registry-cache
 ```
 
@@ -262,7 +264,7 @@ extraEnv:
 ```
 
 ```bash
-helm upgrade --install registryproxy-ha ./charts/registryproxy -f ha-values.yaml
+helm upgrade --install registryproxy-ha oci://ghcr.io/mxorbit/charts/registryproxy -f ha-values.yaml
 ```
 
 - S3 兼容服务可设置 `cache.ha.endpoint`、`cache.ha.pathStyle` 和 `cache.ha.prefix`。通过 `extraEnv` 补充上游、认证模式和回收策略等配置，凭据通过 `existingSecret` 注入。
@@ -280,34 +282,6 @@ helm upgrade --install registryproxy-ha ./charts/registryproxy -f ha-values.yaml
 两项探针均无需认证。PostgreSQL 或 S3 故障时代理仍可就绪，受影响的请求在发出响应头前尽量回源，依赖恢复后自动重试缓存。传输中断时客户端需重新拉取。
 
 静态配置错误会导致启动失败。数据库迁移版本或校验和不匹配时，程序记录错误并保留普通代理服务。排查时可临时设置 `RUST_LOG=info,registry_proxy=debug`，通过摘要或对象 UUID 核对缓存命中、合并下载、透传及清理日志。分享日志前请移除连接串、凭据和签名 URL。
-
-## 升级与回切
-
-### 迁移到 HA
-
-1. 保存原镜像版本、配置和缓存卷位置。继续使用 `local` 时可直接挂载原目录。迁入 HA 时使用独立数据库和空前缀，保留原卷供回切，HA 从冷缓存开始填充。
-2. 用独立的 release 启动 HA，验证所用数据库直连或事务池能完成迁移。确认副本间的 DNS 解析和内部端口连通。
-3. 向一个副本请求 `GET /v2/<仓库>/blobs/sha256:<摘要>`，完整下载一个未缓存的 Blob。等对象发布后，在另一个副本重复请求，确认日志显示命中且上游请求数没有增加。重启首个副本后再验证一次。按 Tag 请求始终回源。
-4. 将入口切到 HA 公共 Service，确认拉取成功后排空旧实例。
-
-### 滚动升级
-
-确认新旧版本支持共用数据库及对象布局，再更新 `image.tag` 并执行 Helm 升级。逐个替换副本，每个新副本就绪后检查缓存读写和迁移日志。若出现 schema 不兼容，暂停滚动并核对版本。
-
-收到 `SIGTERM` 或 `SIGINT` 后，实例进入排空状态，停止接纳新的缓存填充和维护任务，保留在途请求和内部读取，最多等待 30 秒。排空期间，已建立的公共连接可完成下一次请求并收到 `Connection: close`，直连该实例的新业务连接收到 503。Chart 为 Pod 预留 45 秒退出时间，在 Kubernetes 1.30 及以上的 HA 模式中先等待 5 秒，让 Service 摘流。未完成的下载由客户端重试，其他副本可在租约释放或到期后重新竞争下载。
-
-### 回切
-
-先停止向新实例分发请求并排空，使用原镜像、原配置和原缓存目录恢复旧实例，确认就绪后切回流量。旧版本只回收 Blob，回切期间请将保留的 `manifests/` 目录计入磁盘用量。需要立即恢复纯代理时，可用当前镜像显式设置 `CACHE_MODE=none`。保留 HA 数据库和 S3 前缀供核对，避免直接逆向修改 schema。
-
-### 撤权
-
-撤销上游凭据或缩小账号权限时，先关闭入口并停止整个信任域的所有副本，更新凭据与路由。
-
-- `local` 清空 `CACHE_DIR/sha256/` 和 `CACHE_DIR/manifests/sha256/`。
-- `ha` 同时切换到全新数据库和空的 S3 前缀，单独清退旧存储。回切时也要隔离旧缓存。
-
-重启后通过受控入口按摘要请求已撤权的私有 Blob 和 Manifest，确认无法再读到旧内容后再开放入口。
 
 ## 反向代理
 

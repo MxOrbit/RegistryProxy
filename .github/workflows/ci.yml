@@ -13,6 +13,8 @@ jobs:
   rust:
     name: Fmt, Clippy, Test
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
 
     steps:
       - name: Checkout
@@ -21,8 +23,11 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
 
-      - name: Cache cargo
+      - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
         run: cargo fmt --check
@@ -79,5 +84,5 @@ jobs:
           file: ./Dockerfile
           push: false
           platforms: linux/amd64,linux/arm/v7,linux/arm64/v8
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=ci-docker
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,scope=ci-docker,mode=max' || '' }}

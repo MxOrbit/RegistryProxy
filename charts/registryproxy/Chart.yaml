@@ -3,4 +3,4 @@ name: registryproxy
 description: Docker Registry proxy with optional local or shared caching
 type: application
 version: 0.1.0
-appVersion: "2.0.0"
+appVersion: "latest"

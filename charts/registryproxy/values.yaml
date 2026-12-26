@@ -1,7 +1,7 @@
 replicaCount: null
 image:
   repository: mmx233/registry-proxy
-  tag: latest
+  tag: "" # Defaults to the chart's appVersion.
   pullPolicy: IfNotPresent
 
 podLabels: {}

@@ -1,0 +1,95 @@
+name: Release Docker Image and Helm Chart
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  docker:
+    name: Publish Docker image
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+        with:
+          cache-binary: false
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: mmx233/registry-proxy
+          tags: |
+            type=raw,value=${{ github.ref_name }}
+            type=raw,value=latest
+
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          no-cache: true
+          platforms: linux/amd64,linux/arm/v7,linux/arm64/v8
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  chart:
+    name: Publish and sign Helm chart
+    needs: docker
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Package Helm chart
+        run: |
+          helm package charts/registryproxy --destination "$RUNNER_TEMP" \
+            --version "${GITHUB_REF_NAME#v}" --app-version "$GITHUB_REF_NAME"
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push, sign and verify Helm chart
+        shell: bash
+        run: |
+          registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
+          package="$RUNNER_TEMP/registryproxy-${GITHUB_REF_NAME#v}.tgz"
+          log="$RUNNER_TEMP/helm-push.log"
+          helm push "$package" "oci://$registry" \
+            --registry-config "${DOCKER_CONFIG:-$HOME/.docker}/config.json" 2>&1 | tee "$log"
+          digest=$(awk '$1 == "Digest:" {print $2}' "$log")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+
+          chart="$registry/registryproxy@$digest"
+          cosign sign --yes "$chart"
+          cosign verify "$chart" \
+            --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
