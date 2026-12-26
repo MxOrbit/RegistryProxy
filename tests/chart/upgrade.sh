@@ -80,8 +80,13 @@ smoke() {
 }
 
 release() {
-  h "$1" "$mode" "$chart" "${args[@]}" --set "proxy.logFilter=$2" --wait --timeout 90s
-  k rollout status "$workload/$name" --timeout=90s
+  local timeout=90s
+  # Both HA replicas can drain for 45s each before their replacements become ready.
+  if [[ $mode == ha && $1 == upgrade ]]; then
+    timeout=3m
+  fi
+  h "$1" "$mode" "$chart" "${args[@]}" --set "proxy.logFilter=$2" --wait --timeout "$timeout"
+  k rollout status "$workload/$name" --timeout="$timeout"
   local filter
   filter=$(k get "$workload/$name" -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="RUST_LOG")].value}')
   [[ $filter == "$2" ]]
@@ -131,7 +136,14 @@ sidecars:
   - name: peer-check
     image: busybox:1.37.0
     imagePullPolicy: Never
-    command: ["sleep", "3600"]
+    # Handle SIGTERM as PID 1 so the test helper releases the pod immediately.
+    command: ["sh", "-c"]
+    args:
+      - |
+        sleep 3600 &
+        child=$!
+        trap 'kill "$child"; exit 0' TERM
+        wait "$child"
     securityContext:
       allowPrivilegeEscalation: false
       readOnlyRootFilesystem: true
