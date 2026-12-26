@@ -1,0 +1,19 @@
+{{- if eq .Values.cache.mode "ha" }}
+{{- include "registryproxy.warnings" . }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  {{- include "registryproxy.metadata" (dict "root" .) | nindent 2 }}
+spec:
+  serviceName: {{ include "registryproxy.headless" . }}
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount | default 2 }}
+  {{- end }}
+  updateStrategy:
+    {{- merge (deepCopy .Values.statefulSet.updateStrategy) (dict "type" "RollingUpdate") | toYaml | nindent 4 }}
+  selector:
+    matchLabels:
+      {{- include "registryproxy.selectorLabels" . | nindent 6 }}
+  template:
+    {{- include "registryproxy.pod" . | nindent 4 }}
+{{- end }}

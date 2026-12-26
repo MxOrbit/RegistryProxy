@@ -1,0 +1,24 @@
+{{- include "registryproxy.validate" . -}}
+{{- if ne .Values.cache.mode "ha" }}
+{{- $strategy := .Values.deployment.strategy }}
+{{- include "registryproxy.warnings" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  {{- include "registryproxy.metadata" (dict "root" .) | nindent 2 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount | default 1 }}
+  {{- end }}
+  strategy:
+    {{- if eq .Values.cache.mode "local" }}
+    type: Recreate
+    {{- else }}
+    {{- merge (deepCopy $strategy) (dict "type" "RollingUpdate") | toYaml | nindent 4 }}
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "registryproxy.selectorLabels" . | nindent 6 }}
+  template:
+    {{- include "registryproxy.pod" . | nindent 4 }}
+{{- end }}

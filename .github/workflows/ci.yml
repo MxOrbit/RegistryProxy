@@ -5,6 +5,7 @@ on:
     branches:
       - main
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -54,27 +55,12 @@ jobs:
         timeout-minutes: 25
         run: bash tests/ha/services.sh bash tests/ha/run.sh
 
-      - name: Check chart modes
-        run: |
-          chart=charts/registryproxy
-          check_chart() {
-            helm lint "$chart" --strict "$@"
-            helm template registryproxy "$chart" "$@" > /dev/null
-          }
-          check_chart
-          check_chart --set cache.mode=local --set cache.local.existingClaim=registry-cache
-          check_chart --set cache.mode=ha --set existingSecret=registryproxy-credentials \
-            --set cache.ha.bucket=registry-cache --set cache.ha.region=us-east-1 --set networkPolicy.enabled=true
-          bridge='{"groups":[{"endpoints":[{"address":"primary.example.com"},{"address":"backup.example.com"}]}]}'
-          check_chart --set replicaCount=2 --set existingSecret=registryproxy-credentials --set-json "bridge=$bridge"
-          if helm template registryproxy "$chart" --set-json "bridge=$bridge" \
-            --set 'extraEnv[0].name=BRIDGE_CONFIG_FILE,extraEnv[0].value=/config.json' >/dev/null 2>&1; then
-            echo "Conflicting Bridge configuration was accepted" >&2
-            exit 1
-          fi
+  chart:
+    uses: ./.github/workflows/chart.yml
 
   docker:
     name: Docker Build
+    if: github.ref_type != 'tag'
     runs-on: ubuntu-latest
 
     steps:

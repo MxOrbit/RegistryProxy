@@ -1,54 +1,286 @@
-replicaCount: null
-image:
-  repository: mmx233/registry-proxy
-  tag: "" # Defaults to the chart's appVersion.
-  pullPolicy: IfNotPresent
+# RegistryProxy Helm chart values.
+# The namespace always comes from the Helm release.
+# Empty optional application settings defer to the process or environment.
 
+# nameOverride changes the application name and selector. Set before installation.
+nameOverride: ""
+# fullnameOverride replaces the generated resource name. Reserve room for -headless.
+fullnameOverride: ""
+# Common metadata applies to chart resources and pods. Selector labels are reserved.
+commonLabels: {}
+commonAnnotations: {}
 podLabels: {}
-extraEnv: []
-existingSecret: ""
+podAnnotations: {}
 
-# Omit bridge for direct upstream access. For two streaming replicas, set
-# replicaCount: 2 and keep cache.mode: none. Order determines failover.
+image:
+  # registry prefixes repository. Clear it for a fully qualified repository.
+  registry: docker.io
+  repository: mmx233/registry-proxy
+  # tag defaults to Chart.appVersion. Quote numeric tags.
+  tag: ""
+  # digest pins an OCI image by sha256 and takes precedence over tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+# imagePullSecrets uses Kubernetes LocalObjectReference entries, e.g. [{name: pull-secret}].
+imagePullSecrets: []
+
+serviceAccount:
+  # create provisions a dedicated service account with no RBAC bindings.
+  create: true
+  # name defaults to the release fullname when created, or default when reused.
+  name: ""
+  # annotations apply to a chart-created account, e.g. for workload identity.
+  annotations: {}
+# automountServiceAccountToken applies to the pod and any chart-created account.
+automountServiceAccountToken: false
+
+# replicaCount defaults to 1 for none/local and 2 for ha. Omit when using HPA.
+replicaCount: null
+# containerPort controls the application listener independently of service.port.
+containerPort: 3000
+# resources accepts native requests and limits, including ephemeral-storage.
+resources: {}
+nodeSelector: {}
+affinity: {}
+tolerations: []
+topologySpreadConstraints: []
+priorityClassName: ""
+runtimeClassName: ""
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  # fsGroup defaults to 65532 for cache volumes and mounted credential files.
+  fsGroup: null
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+# Allow the process up to 30 seconds to drain after preStop completes.
+terminationGracePeriodSeconds: 45
+# lifecycle inherits the HA preStop sleep of 5s on Kubernetes >=1.30.
+# Set {} to disable the default, or supply a complete Kubernetes Lifecycle object.
+lifecycle: null
+# Probes use the public named port. The image has no shell.
+startupProbe:
+  enabled: true
+  httpGet:
+    path: /healthz
+    port: http
+  initialDelaySeconds: 0
+  periodSeconds: 2
+  timeoutSeconds: 2
+  failureThreshold: 30
+  successThreshold: 1
+readinessProbe:
+  enabled: true
+  httpGet:
+    path: /readyz
+    port: http
+  initialDelaySeconds: 0
+  periodSeconds: 2
+  timeoutSeconds: 2
+  failureThreshold: 1
+  successThreshold: 1
+livenessProbe:
+  enabled: true
+  httpGet:
+    path: /healthz
+    port: http
+  initialDelaySeconds: 0
+  periodSeconds: 10
+  timeoutSeconds: 2
+  failureThreshold: 3
+  successThreshold: 1
+
+deployment:
+  # strategy defaults to RollingUpdate for none. local requires Recreate.
+  # Example for none: {type: RollingUpdate, rollingUpdate: {maxSurge: 1, maxUnavailable: 0}}
+  strategy: {}
+statefulSet:
+  # updateStrategy applies to ha. Use RollingUpdate or OnDelete.
+  # Example: {type: RollingUpdate, rollingUpdate: {partition: 0}}
+  updateStrategy: {}
+podDisruptionBudget:
+  # Enable for replicated workloads. A single protected replica can block eviction.
+  enabled: false
+  # Set at most one. With both unset, the enabled budget uses maxUnavailable: 1.
+  minAvailable: null
+  maxUnavailable: null
+autoscaling:
+  # Opt in for none or ha. Supply autoscaling/v2 metrics and a matching resource budget.
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 5
+  # Example: [{type: Resource, resource: {name: cpu, target: {type: Utilization, averageUtilization: 70}}}]
+  metrics: []
+  # behavior accepts autoscaling/v2 scaling rules, including scaleDown stabilization.
+  behavior: {}
+
+service:
+  # Only the public HTTP listener is exposed here.
+  type: ClusterIP
+  port: 3000
+  annotations: {}
+  labels: {}
+  # nodePort applies to NodePort or LoadBalancer. Omit for dynamic allocation.
+  nodePort: null
+  externalTrafficPolicy: ""
+  loadBalancerClass: ""
+  loadBalancerSourceRanges: []
+  allocateLoadBalancerNodePorts: null
+
+ingress:
+  # Publish the root path on each host. Preserve the Host header and streaming bodies.
+  enabled: false
+  className: ""
+  annotations: {}
+  labels: {}
+  # Example: [{host: registry.example.com, paths: [{path: /, pathType: Prefix}]}]
+  hosts: []
+  # Example: [{secretName: registry-tls, hosts: [registry.example.com]}]
+  tls: []
+httpRoute:
+  # Requires gateway.networking.k8s.io/v1 and an existing Gateway.
+  # The backend always points to this release's public Service. TLS belongs to the Gateway.
+  enabled: false
+  annotations: {}
+  labels: {}
+  # Example: [{name: gateway, namespace: ingress, sectionName: https}]
+  parentRefs: []
+  # Example: [registry.example.com]
+  hostnames: []
+  # Optional HTTPRoute timeouts for streaming pulls, subject to controller support.
+  timeouts: {}
+
+networkPolicy:
+  # HA requires exactly one of enabled or externallyManaged. Other modes opt in.
+  enabled: false
+  # Set only when another policy isolates the internal port to this release's HA pods.
+  externallyManaged: false
+  # ingressFrom accepts NetworkPolicyPeer entries for the public listener.
+  # null allows all sources. [] omits the public allow rule.
+  # Example: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress}}}]
+  ingressFrom: null
+  # Additional ingress rules require explicit numeric ports. HA reserves its peer port.
+  extraIngress: []
+  # egress is an optional list of NetworkPolicyEgressRule entries. null leaves egress unmanaged.
+  # When set, HA also allows peer egress. Include DNS, registry, token, Bridge, DB and S3 needs.
+  egress: null
+
+proxy:
+  # mode uses single or route. The application defaults to single.
+  mode: ""
+  # upstream is a registry host with optional port. The default is registry-1.docker.io.
+  upstream: ""
+  # authUrl defaults to https://auth.docker.io and accepts an HTTP(S) URL.
+  authUrl: ""
+  # routes augments the built-in registry map, e.g. {private: registry.example.com}.
+  routes: {}
+  # blockedUserAgents defaults to the application filter (netcraft).
+  blockedUserAgents: []
+  # logFilter maps to RUST_LOG. Example: info,registry_proxy=debug
+  logFilter: ""
+
+auth:
+  # mode uses noauth or basic. Unset inherits AUTH_MODE or the application default noauth.
+  mode: ""
+  # basic credentials are read from Secret keys. Set mode to basic to require them.
+  usernameSecretKeyRef: null  # {name: proxy-auth, key: username}
+  passwordSecretKeyRef: null  # {name: proxy-auth, key: password}
+# upstreamAuthSecretKeyRef mounts a JSON file and sets UPSTREAM_AUTH_FILE.
+upstreamAuthSecretKeyRef: null  # {name: upstream-auth, key: registries.json}
+
+# bridge is optional. Omit the block for direct access. Groups and endpoints are ordered.
 # bridge:
 #   retryBudget: 30s
 #   cooldown: 30s
 #   groups:
 #     - endpoints:
-#         - address: proxy-a.example.com
-#         - address: proxy-b.example.com
+#         - address: primary.example.com
+#         - address: backup.example.com
 #     - registries: [docker.io, ghcr.io]
 #       endpoints:
-#         - address: proxy-c.example.com:8443
-#           authRef: overseas
+#         - address: mirror.example.com:8443
+#           authRef: mirror
 #     - registries: ["*"]
 #       endpoints:
-#         - address: proxy-d.example.com
-#
-# Supply BRIDGE_AUTH JSON via existingSecret or the following extraEnv entry.
-# Omitted authRef selects "default" when present, otherwise anonymous access.
-# Keep each BRIDGE_* input in one place, including keys imported by envFrom.
-# extraEnv:
-#   - name: BRIDGE_AUTH
-#     valueFrom:
-#       secretKeyRef:
-#         name: registryproxy-credentials
-#         key: BRIDGE_AUTH
-
-service:
-  port: 3000
-networkPolicy:
-  enabled: false
+#         - address: fallback.example.com
+# bridgeConfigSecretKeyRef supplies BRIDGE_CONFIG_FILE as an alternative to bridge.
+bridgeConfigSecretKeyRef: null  # {name: bridge-config, key: config.json}
+# bridgeAuthSecretKeyRef supplies BRIDGE_AUTH_FILE independently of the group source.
+bridgeAuthSecretKeyRef: null  # {name: bridge-auth, key: credentials.json}
 
 cache:
+  # mode selects none (streaming), local (exclusive PVC) or ha (PostgreSQL and S3).
   mode: none
+  # ttl uses a positive integer followed by s, m, h or d. Empty disables expiry by default.
+  ttl: ""
+  # gcInterval defaults to 5m in the application.
+  gcInterval: ""
+  # gcThreshold accepts a single watermark or low:high, e.g. 80Gi:100Gi.
+  # Percentages such as 80%:90% apply only to local filesystem usage.
+  gcThreshold: ""
+  # Per-process admission limits use positive bytes or Ki, Mi, Gi, Ti suffixes.
+  # tempMaxSize caps reserved bytes. tempMinFree protects free space on the filesystem.
+  tempMaxSize: ""
+  tempMinFree: ""
+
   local:
+    # Select exactly one exclusive PVC source in local mode.
     existingClaim: ""
+    persistence:
+      # create requires an explicit size, e.g. 50Gi.
+      create: false
+      size: ""
+      # storageClass null uses the cluster default. An empty string requests no class.
+      storageClass: null
+      accessModes: [ReadWriteOnce]
+      annotations: {}
+      labels: {}
+      # keep adds helm.sh/resource-policy: keep. Reuse a retained claim via existingClaim.
+      keep: true
+
   ha:
+    # internalPort is for direct HTTP traffic between HA replicas only.
     internalPort: 8081
-    bucket: ""
-    region: ""
-    endpoint: ""
-    pathStyle: false
-    prefix: registryproxy/v1/
-    sizeLimit: ""
+    # sizeLimit is a Kubernetes quantity for each pod's disk-backed emptyDir.
+    # Example: 12Gi with cache.tempMaxSize set to 10Gi.
+    emptyDir:
+      sizeLimit: ""
+    # reconcileInterval defaults to 24h.
+    reconcileInterval: ""
+    postgresql:
+      # urlSecretKeyRef supplies the entire PostgreSQL read/write URL.
+      urlSecretKeyRef: null  # {name: database, key: url}
+    s3:
+      bucket: ""
+      region: ""
+      endpoint: ""
+      pathStyle: false
+      prefix: registryproxy/v1/
+      # Leave these references unset for the AWS SDK credential chain or environment credentials.
+      accessKeyIdSecretKeyRef: null  # {name: s3, key: accessKeyId}
+      secretAccessKeySecretKeyRef: null  # {name: s3, key: secretAccessKey}
+      sessionTokenSecretKeyRef: null  # {name: s3, key: sessionToken}
+
+# existingSecret imports all keys as environment variables via envFrom.
+# Each setting must have a single source. Offline rendering cannot inspect external keys.
+existingSecret: ""
+# extraEnv accepts Kubernetes EnvVar entries. Prefer secretKeyRef for credentials.
+# Inline credentials trigger warnings and are stored in Helm history and Pod specs.
+extraEnv: []
+# extraEnvFrom accepts Kubernetes EnvFromSource entries.
+extraEnvFrom: []
+# Supply native Kubernetes volume, mount and container objects.
+# Extra containers must meet the security requirements of the target namespace.
+extraVolumes: []
+extraVolumeMounts: []
+initContainers: []
+sidecars: []
+# Touch a non-sensitive revision annotation in podAnnotations to roll external Secret changes.

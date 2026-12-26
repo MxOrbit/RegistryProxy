@@ -1,0 +1,22 @@
+{{- $name := include "registryproxy.fullname" . -}}
+RegistryProxy uses {{ .Values.cache.mode }} cache mode.
+Service: http://{{ $name }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
+
+Check rollout and readiness:
+  kubectl -n {{ .Release.Namespace }} rollout status {{ include "registryproxy.kind" . | lower }}/{{ $name }}
+  kubectl -n {{ .Release.Namespace }} port-forward service/{{ $name }} 3000:{{ .Values.service.port }}
+  curl -fsS http://127.0.0.1:3000/readyz
+{{ if eq .Values.cache.mode "local" }}
+Keep PVC {{ .Values.cache.local.existingClaim | default $name }} exclusive to this instance.
+{{ else if eq .Values.cache.mode "ha" }}
+Verify only this release's peers can reach TCP {{ .Values.cache.ha.internalPort }}.
+Readiness can stay healthy while shared cache dependencies are unavailable.
+{{ end }}
+{{- if or .Values.ingress.enabled .Values.httpRoute.enabled (ne .Values.service.type "ClusterIP") }}
+Verify TLS termination and client authentication before allowing external pulls.
+{{- end }}
+{{- if .Values.upstreamAuthSecretKeyRef }}
+Clients can use the configured upstream permissions. Limit access to a single trust domain.
+{{- end }}
+Roll pods after rotating external credentials.
+{{ include "registryproxy.warnings" . }}

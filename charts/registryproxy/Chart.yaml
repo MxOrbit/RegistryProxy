@@ -1,6 +1,19 @@
 apiVersion: v2
 name: registryproxy
-description: Docker Registry proxy with optional local or shared caching
+description: Pull-through registry proxy with ordered upstream failover and optional local or shared caching
 type: application
-version: 0.1.0
-appVersion: "latest"
+# Release packaging sets version and appVersion from the same Git tag.
+version: 0.0.0-dev
+appVersion: "v2.4.0"
+kubeVersion: ">=1.25.0-0"
+home: https://github.com/MxOrbit/RegistryProxy
+sources:
+  - https://github.com/MxOrbit/RegistryProxy
+keywords:
+  - registry
+  - proxy
+  - cache
+  - docker
+  - oci
+annotations:
+  licenses: Apache-2.0

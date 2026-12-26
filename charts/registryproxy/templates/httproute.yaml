@@ -1,0 +1,23 @@
+{{- $route := .Values.httpRoute -}}
+{{- if $route.enabled }}
+{{- $name := include "registryproxy.fullname" . }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  {{- include "registryproxy.metadata" (dict "root" . "name" $name "labels" $route.labels "annotations" $route.annotations) | nindent 2 }}
+spec:
+  parentRefs:
+    {{- toYaml $route.parentRefs | nindent 4 }}
+  {{- with $route.hostnames }}
+  hostnames:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - backendRefs:
+        - name: {{ $name | quote }}
+          port: {{ .Values.service.port }}
+      {{- with $route.timeouts }}
+      timeouts:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

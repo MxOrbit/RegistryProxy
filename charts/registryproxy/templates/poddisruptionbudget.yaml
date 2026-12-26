@@ -1,0 +1,18 @@
+{{- $budget := .Values.podDisruptionBudget -}}
+{{- if $budget.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  {{- include "registryproxy.metadata" (dict "root" .) | nindent 2 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "registryproxy.selectorLabels" . | nindent 6 }}
+  {{- if ne $budget.minAvailable nil }}
+  minAvailable: {{ $budget.minAvailable }}
+  {{- else if ne $budget.maxUnavailable nil }}
+  maxUnavailable: {{ $budget.maxUnavailable }}
+  {{- else }}
+  maxUnavailable: 1
+  {{- end }}
+{{- end }}

@@ -1,0 +1,14 @@
+# Replace both HTTPS authorities. The credentials JSON must define "mirror".
+bridge:
+  retryBudget: 30s
+  cooldown: 30s
+  groups:
+    - registries: [docker.io, ghcr.io]
+      endpoints:
+        - address: primary.example.com
+          authRef: mirror
+        - address: backup.example.com:8443
+          authRef: mirror
+bridgeAuthSecretKeyRef:
+  name: bridge-auth
+  key: credentials.json

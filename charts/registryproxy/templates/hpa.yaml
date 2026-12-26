@@ -1,0 +1,20 @@
+{{- $hpa := .Values.autoscaling -}}
+{{- if $hpa.enabled }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  {{- include "registryproxy.metadata" (dict "root" .) | nindent 2 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: {{ include "registryproxy.kind" . }}
+    name: {{ include "registryproxy.fullname" . | quote }}
+  minReplicas: {{ $hpa.minReplicas }}
+  maxReplicas: {{ $hpa.maxReplicas }}
+  metrics:
+    {{- toYaml $hpa.metrics | nindent 4 }}
+  {{- with $hpa.behavior }}
+  behavior:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}

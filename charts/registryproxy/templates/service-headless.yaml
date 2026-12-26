@@ -1,0 +1,17 @@
+{{- if eq .Values.cache.mode "ha" }}
+apiVersion: v1
+kind: Service
+metadata:
+  {{- include "registryproxy.metadata" (dict "root" . "name" (include "registryproxy.headless" .)) | nindent 2 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "registryproxy.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: internal
+      appProtocol: tcp
+      protocol: TCP
+      port: {{ .Values.cache.ha.internalPort }}
+      targetPort: internal
+{{- end }}

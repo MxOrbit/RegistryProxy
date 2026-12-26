@@ -1,0 +1,32 @@
+# Create proxy-db in the release namespace and replace the bucket.
+# Supply S3 credentials through workload identity or the references below.
+networkPolicy:
+  enabled: true
+  # Restrict the public listener to your ingress namespace.
+  ingressFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress
+podDisruptionBudget:
+  enabled: true
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+    ephemeral-storage: 12Gi
+cache:
+  mode: ha
+  tempMaxSize: 10Gi
+  tempMinFree: 2Gi
+  ha:
+    emptyDir:
+      sizeLimit: 12Gi
+    postgresql:
+      urlSecretKeyRef:
+        name: proxy-db
+        key: url
+    s3:
+      bucket: example-registry-cache
+      region: us-east-1
+      # accessKeyIdSecretKeyRef: {name: proxy-s3, key: accessKeyId}
+      # secretAccessKeySecretKeyRef: {name: proxy-s3, key: secretAccessKey}

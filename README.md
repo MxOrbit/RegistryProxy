@@ -301,51 +301,15 @@ done
 
 即使省略 TTL 和水位，程序仍会清理到期租约和待删除数据，并按 `CACHE_RECONCILE_INTERVAL` 巡检前缀内超过 24 小时的孤儿对象和未完成上传。无需另配生命周期策略。
 
-## Kubernetes 部署
+## Kubernetes
 
-从 GHCR 安装或升级 Helm Chart。默认使用最新稳定版 Chart，运行单副本 Deployment，`cache.mode=none`。
+Use Kubernetes 1.25+ and Helm 3.14+ or Helm 4. The default release runs one streaming proxy without authentication or caching. Restrict access before publishing it.
 
 ```bash
 helm upgrade --install registryproxy oci://ghcr.io/mxorbit/charts/registryproxy
 ```
 
-指定版本时加上 `--version X.Y.Z`。Chart 版本对应去掉 `v` 前缀的 Git 标签，默认拉取 `mmx233/registry-proxy:vX.Y.Z`。可通过 `image.repository` 和 `image.tag` 覆盖镜像。
-
-使用本地缓存时，必须指定已有的独占可写 PVC。将 `registry-cache` 替换为 PVC 名称，Chart 使用单副本和 `Recreate` 策略。
-
-```bash
-helm upgrade --install registryproxy oci://ghcr.io/mxorbit/charts/registryproxy \
-  --set cache.mode=local --set cache.local.existingClaim=registry-cache
-```
-
-部署 HA 时，在目标命名空间预建 Secret `registryproxy-credentials`，键名使用 `DATABASE_URL` 和所需的 AWS 凭据变量名。将以下内容保存为 `ha-values.yaml`，按实际情况替换桶名和区域。
-
-```yaml
-replicaCount: 2
-existingSecret: registryproxy-credentials
-cache:
-  mode: ha
-  ha:
-    bucket: example-registry-cache
-    region: us-east-1
-    sizeLimit: 12Gi
-networkPolicy:
-  enabled: true
-extraEnv:
-  - name: CACHE_TEMP_MAX_SIZE
-    value: "10Gi"
-  - name: CACHE_TEMP_MIN_FREE
-    value: "2Gi"
-```
-
-```bash
-helm upgrade --install registryproxy-ha oci://ghcr.io/mxorbit/charts/registryproxy -f ha-values.yaml
-```
-
-- S3 兼容服务可设置 `cache.ha.endpoint`、`cache.ha.pathStyle` 和 `cache.ha.prefix`。通过 `extraEnv` 补充上游、认证模式和回收策略等配置，凭据通过 `existingSecret` 注入。
-- HA 使用 StatefulSet，默认两个副本，每个 Pod 独占一个 `emptyDir`。`cache.ha.sizeLimit` 限制卷大小，应用的临时空间预留需另设。扩缩容时修改 `replicaCount` 后重新执行升级命令。
-- 公共 Service 只暴露 `service.port`。Chart 使用 Pod 名、Headless Service 和 `cache.ha.internalPort` 生成各自的 `ADVERTISE_ADDR`，排空期间仍发布内部地址。
-- `networkPolicy.enabled` 默认关闭，内部接口信任可达的客户端，未启用时请通过部署网络限制访问。示例允许公共端口和探针流量，内部端口只放行同命名空间、同一 release 的 HA Pod。部署后确认网络插件执行了策略，并从组内、组外分别验证内部端口的连通性和隔离效果。
+See the [chart guide](charts/registryproxy/README.md) for version pinning, upgrades and [local PVC](charts/registryproxy/examples/local.yaml), [HA](charts/registryproxy/examples/ha.yaml), [Bridge](charts/registryproxy/examples/bridge.yaml) and [authentication](charts/registryproxy/examples/authentication.yaml) examples. HA requires an explicit NetworkPolicy choice.
 
 ## 健康检查
 

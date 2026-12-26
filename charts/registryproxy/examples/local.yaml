@@ -1,0 +1,11 @@
+# Requires a default StorageClass. Use one exclusive claim per proxy.
+cache:
+  mode: local
+  gcThreshold: "75%:85%"
+  tempMaxSize: 8Gi
+  tempMinFree: 2Gi
+  local:
+    persistence:
+      create: true
+      size: 50Gi
+      keep: true

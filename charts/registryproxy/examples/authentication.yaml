@@ -1,0 +1,13 @@
+# Terminate TLS before forwarding Basic credentials to the HTTP Service.
+auth:
+  mode: basic
+  usernameSecretKeyRef:
+    name: proxy-auth
+    key: username
+  passwordSecretKeyRef:
+    name: proxy-auth
+    key: password
+# Remove this reference if the upstream accepts anonymous pulls.
+upstreamAuthSecretKeyRef:
+  name: upstream-auth
+  key: registries.json

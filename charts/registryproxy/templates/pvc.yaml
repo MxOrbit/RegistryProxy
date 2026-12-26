@@ -1,0 +1,20 @@
+{{- $pvc := .Values.cache.local.persistence -}}
+{{- if and (eq .Values.cache.mode "local") $pvc.create }}
+{{- $annotations := deepCopy $pvc.annotations }}
+{{- if $pvc.keep }}
+  {{- $_ := set $annotations "helm.sh/resource-policy" "keep" }}
+{{- end }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  {{- include "registryproxy.metadata" (dict "root" . "labels" $pvc.labels "annotations" $annotations) | nindent 2 }}
+spec:
+  accessModes:
+    {{- toYaml $pvc.accessModes | nindent 4 }}
+  {{- if ne $pvc.storageClass nil }}
+  storageClassName: {{ $pvc.storageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $pvc.size | quote }}
+{{- end }}

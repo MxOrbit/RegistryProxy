@@ -1,26 +1,41 @@
-{{- if and (eq .Values.cache.mode "ha") .Values.networkPolicy.enabled }}
+{{- $policy := .Values.networkPolicy -}}
+{{- if $policy.enabled }}
+{{- $ha := eq .Values.cache.mode "ha" -}}
+{{- $selector := include "registryproxy.selectorLabels" . -}}
+{{- $peer := dict "podSelector" (dict "matchLabels" (fromYaml $selector)) -}}
+{{- $internal := list (dict "protocol" "TCP" "port" .Values.cache.ha.internalPort) -}}
+{{- $ingress := list -}}
+{{- if or (eq $policy.ingressFrom nil) $policy.ingressFrom -}}
+  {{- $public := dict "ports" (list (dict "protocol" "TCP" "port" (int (include "registryproxy.port" .)))) -}}
+  {{- with $policy.ingressFrom -}}
+    {{- $_ := set $public "from" . -}}
+  {{- end -}}
+  {{- $ingress = append $ingress $public -}}
+{{- end -}}
+{{- if $ha -}}
+  {{- $ingress = append $ingress (dict "from" (list $peer) "ports" $internal) -}}
+{{- end -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "registryproxy.fullname" . }}
-  namespace: {{ .Release.Namespace | quote }}
-  labels:
-    {{- include "registryproxy.labels" . | nindent 4 }}
+  {{- include "registryproxy.metadata" (dict "root" . "name" (include "registryproxy.fullname" .)) | nindent 2 }}
 spec:
   podSelector:
     matchLabels:
-      {{- include "registryproxy.selectorLabels" . | nindent 6 }}
+      {{- $selector | nindent 6 }}
   policyTypes:
     - Ingress
+    {{- if ne $policy.egress nil }}
+    - Egress
+    {{- end }}
   ingress:
-    - ports:
-        - protocol: TCP
-          port: {{ .Values.service.port }}
-    - from:
-        - podSelector:
-            matchLabels:
-              {{- include "registryproxy.selectorLabels" . | nindent 14 }}
-      ports:
-        - protocol: TCP
-          port: {{ .Values.cache.ha.internalPort }}
+    {{- concat $ingress $policy.extraIngress | toYaml | nindent 4 }}
+  {{- if ne $policy.egress nil }}
+  {{- $egress := $policy.egress }}
+  {{- if $ha }}
+    {{- $egress = append $egress (dict "to" (list $peer) "ports" $internal) }}
+  {{- end }}
+  egress:
+    {{- toYaml $egress | nindent 4 }}
+  {{- end }}
 {{- end }}
