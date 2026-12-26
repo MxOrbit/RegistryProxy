@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Mutex, time::Duration};
 
 use chrono::{DateTime, Utc};
 use sqlx::{Error, Postgres, Transaction};
@@ -14,7 +14,7 @@ const SQL_RESERVE: Duration = Duration::from_millis(100);
 pub(super) struct Maintenance {
     db: Db,
     owner: Uuid,
-    deadline: Instant,
+    deadline: Mutex<Instant>,
 }
 
 pub(super) struct Pending {
@@ -83,16 +83,16 @@ impl Maintenance {
         Ok(Some(Self {
             db: db.clone(),
             owner,
-            deadline,
+            deadline: Mutex::new(deadline),
         }))
     }
 
     pub(super) fn deadline(&self) -> Instant {
-        self.deadline
+        *self.deadline.lock().unwrap()
     }
 
     async fn begin(&self) -> Result<Transaction<'static, Postgres>, Error> {
-        let budget = self.deadline.saturating_duration_since(Instant::now());
+        let budget = self.deadline().saturating_duration_since(Instant::now());
         if budget <= SQL_RESERVE {
             return Err(Error::RowNotFound);
         }
@@ -118,16 +118,16 @@ impl Maintenance {
         .bind(self.owner)
         .fetch_one(&mut *tx)
         .await?;
-        ensure_live(self.deadline)?;
+        ensure_live(self.deadline())?;
         tx.commit().await?;
-        ensure_live(self.deadline)
+        ensure_live(self.deadline())
     }
 
     pub(super) async fn check(&self) -> Result<(), Error> {
         self.commit(self.begin().await?).await
     }
 
-    pub(super) async fn renew(&mut self, duration: Duration) -> Result<(), Error> {
+    pub(super) async fn renew(&self, duration: Duration) -> Result<(), Error> {
         let start = Instant::now();
         let mut tx = self.begin().await?;
         let remaining = sqlx::query_scalar::<_, i64>(
@@ -144,7 +144,7 @@ impl Maintenance {
         let renewed = deadline(start, remaining)?;
         self.commit(tx).await?;
         ensure_live(renewed)?;
-        self.deadline = renewed;
+        *self.deadline.lock().unwrap() = renewed;
         Ok(())
     }
 
@@ -368,7 +368,7 @@ impl Maintenance {
         .bind(interval.as_secs_f64())
         .fetch_one(&mut *tx)
         .await?;
-        ensure_live(self.deadline)?;
+        ensure_live(self.deadline())?;
         tx.commit().await
     }
 }
@@ -426,7 +426,7 @@ mod tests {
                 Maintenance::acquire(&db, LEASE),
                 Maintenance::acquire(&db, LEASE)
             );
-            let mut old = match (first.unwrap(), second.unwrap()) {
+            let old = match (first.unwrap(), second.unwrap()) {
                 (Some(lease), None) | (None, Some(lease)) => lease,
                 _ => panic!("expected one maintenance owner"),
             };

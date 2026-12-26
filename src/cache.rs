@@ -89,7 +89,7 @@ impl Cache {
             .map_err(|err| format!("CACHE_DIR {}: {err}", config.dir.display()))?;
         Ok(Arc::new(Self {
             backend: match &config.ha {
-                Some(ha) => Backend::Ha(ha::Ha::new(ha)?),
+                Some(ha) => Backend::Ha(ha::Ha::new(ha, config)?),
                 None => Backend::Local(Local::open(config, &tmp)?),
             },
             tmp,

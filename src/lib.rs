@@ -16,6 +16,8 @@ mod internal;
 mod proxy;
 mod server;
 
+#[cfg(feature = "ha-integration")]
+pub use cache::ha::configure_lab;
 pub use server::serve;
 
 use cache::Cache;

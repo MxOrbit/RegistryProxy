@@ -38,16 +38,10 @@ pub async fn serve(config: Config) -> ExitCode {
 
     if let Some(cache) = &state.cache
         && let Some(ha) = cache.ha()
+        && let Some(config) = &state.config.cache
+        && let Some(settings) = &config.ha
     {
-        let port = state
-            .config
-            .cache
-            .as_ref()
-            .unwrap()
-            .ha
-            .as_ref()
-            .unwrap()
-            .internal_port;
+        let port = settings.internal_port;
         let internal = match TcpListener::bind(("0.0.0.0", port)).await {
             Ok(listener) => listener,
             Err(error) => {
@@ -61,7 +55,7 @@ pub async fn serve(config: Config) -> ExitCode {
                 error!(%error,"internal service failed");
             }
         });
-        ha.warm().await;
+        ha.warm(config).await;
     }
     info!("Registry Proxy listening on port {port}");
     info!("Mode: {}", mode.as_str());

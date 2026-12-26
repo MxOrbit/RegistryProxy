@@ -1,7 +1,9 @@
+mod collector;
 mod coordination;
 mod db;
-#[cfg(all(test, feature = "ha-integration"))]
+mod hot;
 mod maintenance;
+mod scan;
 mod store;
 #[cfg(all(test, feature = "ha-integration"))]
 mod tests;
@@ -27,7 +29,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::{Cache, CacheKey, Lookup, Source};
-use crate::config::HaConfig;
+use crate::config::{CacheConfig, HaConfig};
 use coordination::Claim;
 pub(crate) use coordination::Object;
 use db::Db;
@@ -40,6 +42,9 @@ const MANIFEST_TIME: Duration = Duration::from_secs(120);
 
 pub(crate) struct Ha {
     db: Db,
+    policy: collector::Policy,
+    hot: hot::Hot,
+    stopping: AtomicBool,
     store: Store,
     address: String,
     pub(crate) peer: reqwest::Client,
@@ -83,7 +88,7 @@ impl Lease {
 }
 
 impl Ha {
-    pub(super) fn new(config: &HaConfig) -> Result<Arc<Self>, String> {
+    pub(super) fn new(config: &HaConfig, gc: &CacheConfig) -> Result<Arc<Self>, String> {
         let peer = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -91,24 +96,37 @@ impl Ha {
             .read_timeout(Duration::from_secs(60))
             .build()
             .map_err(|_| "failed to build internal client")?;
-        Ok(Arc::new(Self {
+        let ha = Arc::new(Self {
+            hot: hot::Hot::new(gc.ttl),
+            policy: policy(),
+            stopping: AtomicBool::new(false),
             db: Db::new(&config.database_url)?,
             address: config.advertise_addr.clone(),
             store: Store::new(config),
             peer,
-        }))
+        });
+        tokio::spawn(hot::run(Arc::downgrade(&ha), ha.hot.lifetime / 2));
+        Ok(ha)
     }
 
-    pub(crate) async fn warm(&self) {
+    pub(crate) async fn warm(self: &Arc<Self>, config: &CacheConfig) {
         match timeout(SQL_BUDGET, async { self.db.begin().await?.commit().await }).await {
             Ok(Ok(())) => info!("shared cache database ready"),
             _ => warn!("shared cache database unavailable, retrying on demand"),
         }
+        tokio::spawn(collector::run(Arc::downgrade(self), config.clone()));
     }
 
     pub(super) async fn lookup(&self, key: &CacheKey) -> Lookup {
+        if let Some(object) = self.hot.get(key) {
+            return Lookup::Remote(Remote::Object(object));
+        }
+        let started = Instant::now();
         match timeout(SQL_BUDGET, self.db.lookup(key)).await {
-            Ok(Ok(Some(object))) => Lookup::Remote(Remote::Object(object)),
+            Ok(Ok(Some(object))) => {
+                self.hot.insert(&object, started);
+                Lookup::Remote(Remote::Object(object))
+            }
             Ok(Ok(None)) => Lookup::Miss,
             _ => Lookup::Unusable,
         }
@@ -177,6 +195,7 @@ impl Ha {
         match self.store.get(object, range).await {
             Ok(body) => Ok(body),
             Err(StoreError::Missing) => {
+                self.hot.invalidate(object);
                 let invalidated = timeout(SQL_BUDGET, self.db.invalidate(object.id)).await;
                 if matches!(invalidated, Ok(Ok(()))) {
                     Err(ReadError::Missing)
@@ -264,4 +283,25 @@ impl Ha {
             }
         }
     }
+}
+
+#[cfg(feature = "ha-integration")]
+static TEST_POLICY: std::sync::OnceLock<collector::Policy> = std::sync::OnceLock::new();
+
+#[cfg(feature = "ha-integration")]
+pub fn configure_lab(grace: u64, protection: u64, page_size: i32, lease: u64) {
+    let _ = TEST_POLICY.set(collector::Policy {
+        grace: Duration::from_secs(grace),
+        protection: Duration::from_secs(protection),
+        page_size,
+        lease: Duration::from_secs(lease.max(1)),
+    });
+}
+
+fn policy() -> collector::Policy {
+    #[cfg(feature = "ha-integration")]
+    if let Some(policy) = TEST_POLICY.get() {
+        return *policy;
+    }
+    collector::Policy::default()
 }

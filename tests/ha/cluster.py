@@ -387,6 +387,25 @@ def commit_loss():
             key = blob.key(object_id)
             check(storage.count("PutObject", key, status=200) == 1, "unexpected F04 upload count")
             check(storage.count("GetObject", key) >= 1, "no shared read after restart")
+            writer.stop()
+            witness = blob.key(uuid4())
+            lab.s3.put_object(Bucket=lab.bucket, Key=witness, Body=blob.body)
+            modified = lab.s3.head_object(Bucket=lab.bucket, Key=witness)["LastModified"]
+            until(lambda: time.time() > modified.timestamp() + 2, "witness still protected")
+            until(lambda: lab.db("""
+                UPDATE registryproxy.maintenance_leases SET next_run_at = 'epoch', next_scan_at = 'epoch'
+                WHERE name = 'gc' AND (owner_id IS NULL OR lease_until <= clock_timestamp())
+                RETURNING name
+            """), "scheduler still busy")
+            reader = lab.start(S3_ENDPOINT=storage.endpoint, HA_TEST_PROTECTION_SECS="1",
+                               CACHE_GC_INTERVAL="1s", CACHE_RECONCILE_INTERVAL="1s")
+            until(lambda: storage.count("DeleteObject", witness, status=204), "scan missed witness")
+            until(lambda: lab.db("""
+                SELECT 1 FROM registryproxy.maintenance_leases
+                WHERE name = 'gc' AND next_scan_at > 'epoch' AND owner_id IS NULL
+            """), "reconciliation did not finish")
+            get(reader.url, blob.path, blob.body)
+            blob.published(object_id, 1)
             check(not storage.count("DeleteObject", key), "published object targeted for deletion")
             blob.log("writer confirmed=true S3 inventory and shared read verified DeleteObject=0")
 

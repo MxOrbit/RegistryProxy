@@ -7,6 +7,8 @@ from http.client import HTTPConnection, IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
+from shutil import copyfileobj
+from tempfile import TemporaryFile
 from threading import Barrier, Event, Lock, Thread
 import time
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -77,6 +79,7 @@ class S3Proxy:
         self.address = endpoint.netloc
         self._lock = Lock()
         self._barriers = {}
+        self._spools = {}
         self._calls = []
 
     def __enter__(self):
@@ -98,6 +101,32 @@ class S3Proxy:
             return sum(name == operation and (key is None or target == key)
                        and target.startswith(prefix) and code == status
                        for name, target, code in self._calls)
+
+    def spool_get(self, key):
+        """Drain the next successful GET to disk before sending its headers.
+
+        MinIO can then delete the object while the client is still reading.
+        The returned event signals when the downstream transfer ends.
+        """
+        finished = Event()
+        with self._lock:
+            if key in self._spools:
+                raise RuntimeError(f"GET already armed for {key}")
+            self._spools[key] = finished
+        return finished
+
+    def _get_source(self, key, reply, stack):
+        with self._lock:
+            finished = self._spools.pop(key, None)
+        if finished is None:
+            return reply
+        stack.callback(finished.set)
+        saved = stack.enter_context(TemporaryFile())
+        copyfileobj(reply, saved, 65536)
+        if saved.tell() != int(reply.getheader("Content-Length")):
+            raise ConnectionError("short S3 GET while spooling")
+        saved.seek(0)
+        return saved
 
     @contextmanager
     def pause(self, operation, key=None, *, response=False, drop=False):
@@ -178,10 +207,13 @@ class _S3Handler(BaseHTTPRequestHandler):
                     backend.putheader(name, value)
                 backend.endheaders()
                 self._request_body(backend)
-                with backend.getresponse() as reply:
+                with backend.getresponse() as reply, ExitStack() as stack:
                     complete = reply.read() if operation == "CompleteMultipartUpload" else b""
                     if proxy._observe(operation, key, reply.status):
                         return
+                    source = reply
+                    if operation == "GetObject" and reply.status == 200:
+                        source = proxy._get_source(key, reply, stack)
                     self.send_response_only(reply.status, reply.reason)
                     for name, value in reply.getheaders():
                         if name.lower() not in ("connection", "transfer-encoding"):
@@ -190,7 +222,7 @@ class _S3Handler(BaseHTTPRequestHandler):
                     self.end_headers()
                     if complete:
                         self.wfile.write(complete)
-                    while chunk := reply.read(65536):
+                    while chunk := source.read(65536):
                         self.wfile.write(chunk)
         except (ConnectionError, IncompleteRead):
             pass

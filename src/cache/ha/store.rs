@@ -7,6 +7,7 @@ use aws_sdk_s3::{
         StalledStreamProtectionConfig, interceptors::BeforeDeserializationInterceptorContextRef,
         retry::RetryConfig, timeout::TimeoutConfig,
     },
+    error::ProvideErrorMetadata,
     operation::{
         abort_multipart_upload::builders::AbortMultipartUploadFluentBuilder,
         head_object::HeadObjectOutput,
@@ -174,7 +175,13 @@ impl Store {
         )
         .await?
         .map(|_| ())
-        .map_err(|_| StoreError::Failed)
+        .or_else(|error| {
+            if error.as_service_error().and_then(|err| err.code()) == Some("NoSuchKey") {
+                Ok(())
+            } else {
+                Err(StoreError::Failed)
+            }
+        })
     }
 
     pub(super) async fn put(&self, object: &Object, body: Bytes) -> Result<(), StoreError> {
