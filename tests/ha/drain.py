@@ -82,7 +82,26 @@ def short_download():
         blob = Blob(lab, "T62 short")
         with blob.paused(owner) as (route, streams, object_id), ExitStack() as stack:
             streams.append(internal_reader(stack, owner, blob, object_id))
+            connection = stack.enter_context(closing(HTTPConnection(urlsplit(owner.url).netloc, timeout=5)))
+            connection.request("GET", "/v2/")
+            with connection.getresponse() as response:
+                check(response.status == 200 and response.read() == b"{}", "initial ping failed")
+            original = connection.sock
+            check(original is not None, "connection was not reusable")
+            socket_copy = stack.enter_context(closing(original.dup()))
             started = terminate(lab, owner)
+            last = Blob(lab, "T62 keepalive")
+            lab.registry.add(last.path, last.body, last.headers)
+            connection.request("GET", last.path)
+            check(connection.sock is original, "client opened a second connection")
+            with connection.getresponse() as response:
+                check(response.status == 200 and response.read() == last.body, "draining keepalive failed")
+                check(response.getheader("Connection", "").lower() == "close", "missing connection close")
+            check(socket_copy.recv(1) == b"", "drained connection remained open")
+            last.upstream(1)
+            check(not last.leases() and not last.active() and not last.keys(),
+                  "draining request triggered a fill")
+            print("T62 keepalive HTTP 200 Connection: close, fills=0", flush=True)
             streams.append(internal_reader(stack, owner, blob, object_id))
             blob.finish(route, streams)
             wait_exit(owner, started)
@@ -153,11 +172,17 @@ def stalled_downloads():
             _, other, _ = stack.enter_context(second.paused(owner))
             streams.extend(other)
             streams.append(internal_reader(stack, owner, first, old))
+            idle = stack.enter_context(closing(HTTPConnection(urlsplit(owner.url).netloc, timeout=3)))
+            idle.request("GET", "/v2/")
+            with idle.getresponse() as ping:
+                check(ping.status == 200 and ping.read() == b"{}", "idle connection setup failed")
+            check(idle.sock is not None, "expected a persistent connection")
             started = terminate(lab, owner)
             remaining = started + DEADLINE - TOLERANCE - time.monotonic()
             readable, _, _ = select(streams, [], [], max(0, remaining))
             check(not readable, "public or internal stream closed before the shared deadline")
             wait_exit(owner, started, stalled=True)
+            check(idle.sock.recv(1) == b"", "idle connection stayed open after deadline")
             for stream in streams:
                 try:
                     extra = stream.read()

@@ -63,6 +63,12 @@ spec:
         - name: {{ .Chart.Name }}
           image: {{ printf "%s:%s" .Values.image.repository (toString .Values.image.tag) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if and $ha (semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version) }}
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -1,14 +1,19 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 
 use axum::{
     Router,
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State, connect_info::Connected},
     http::{StatusCode, header},
     middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::get,
+    serve::IncomingStream,
 };
 
+use tokio::net::TcpListener;
 use tokio_util::task::TaskTracker;
 
 mod auth;
@@ -38,6 +43,7 @@ pub struct AppState {
     basic_auth: Option<Arc<[u8]>>,
     cache: Option<Arc<Cache>>,
     tasks: TaskTracker,
+    drain_started: Arc<OnceLock<Instant>>,
     tokens: Arc<proxy::TokenCache>,
 }
 
@@ -72,6 +78,7 @@ impl AppState {
         };
         let cache = config.cache.as_ref().map(Cache::open).transpose()?;
         Ok(AppState {
+            drain_started: Arc::default(),
             config: Arc::new(config),
             client,
             follow_client,
@@ -144,11 +151,34 @@ async fn readyz(State(state): State<AppState>) -> StatusCode {
     }
 }
 
-async fn admit(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    if state.tasks.is_closed() {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+#[derive(Clone, Copy)]
+struct Accepted(Instant);
+
+impl Connected<IncomingStream<'_, TcpListener>> for Accepted {
+    fn connect_info(_: IncomingStream<'_, TcpListener>) -> Self {
+        Self(Instant::now())
     }
-    next.run(req).await
+}
+
+async fn admit(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let accepted = req
+        .extensions()
+        .get::<ConnectInfo<Accepted>>()
+        .map(|ConnectInfo(Accepted(time))| *time);
+    let mut response = if let Some(start) = state.drain_started.get()
+        && accepted.is_none_or(|time| time >= *start)
+    {
+        StatusCode::SERVICE_UNAVAILABLE.into_response()
+    } else {
+        next.run(req).await
+    };
+    if state.tasks.is_closed() {
+        response.headers_mut().insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("close"),
+        );
+    }
+    response
 }
 
 async fn healthz() -> &'static str {

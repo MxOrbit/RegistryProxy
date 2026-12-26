@@ -78,11 +78,15 @@ pub async fn serve(config: Config) -> ExitCode {
     }
 
     let tasks = state.tasks.clone();
+    let drain_started = state.drain_started.clone();
     let shutdown = stop.clone();
     servers.spawn(async move {
-        axum::serve(listener, router(state))
-            .with_graceful_shutdown(shutdown.cancelled_owned())
-            .await
+        axum::serve(
+            listener,
+            router(state).into_make_service_with_connect_info::<crate::Accepted>(),
+        )
+        .with_graceful_shutdown(shutdown.cancelled_owned())
+        .await
     });
     tokio::select! {
         result=servers.join_next()=>{
@@ -91,6 +95,7 @@ pub async fn serve(config: Config) -> ExitCode {
         }
         ()=shutdown_signal()=>{}
     }
+    let _ = drain_started.set(std::time::Instant::now());
     tasks.close();
     let drain = async {
         tasks.wait().await;

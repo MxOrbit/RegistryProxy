@@ -180,7 +180,7 @@ docker run -d \
 
 为每个缓存域准备一个独立的 PostgreSQL 数据库和一个专用的 S3 前缀。所有副本使用相同的上游、认证、存储和回收配置。每个副本的 `CACHE_DIR` 需对 `65532:65532` 可写，启动时只清理 `tmp/` 下形如 `rp-<UUID>` 的临时文件。
 
-所有副本连接同一个 PostgreSQL 读写端点，支持直连和 PgBouncer transaction 模式（包括 `max_prepared_statements=0`）。每个副本最多使用 8 个数据库连接。程序在建立连接时校验并自动迁移固定的 `registryproxy` schema，数据库账号需要建 schema、建表和读写权限。
+数据库与桶、前缀是一组配置。更换桶或前缀时请一并切换数据库，否则新位置的 404 可能使旧对象记录失效。所有副本连接同一个 PostgreSQL 读写端点，支持直连和 PgBouncer transaction 模式（包括 `max_prepared_statements=0`）。每个副本最多使用 8 个数据库连接。程序在建立连接时校验并自动迁移固定的 `registryproxy` schema，数据库账号需要建 schema、建表和读写权限。
 
 | 变量 | 默认值 | 用途 |
 |---|---|---|
@@ -220,7 +220,7 @@ done
 
 #### HA 容量与回收
 
-`CACHE_GC_THRESHOLD` 只接受字节水位，例如 `400Gi:500Gi`。有效对象正文总量超过 500 GiB 时，按最近访问时间从旧到新回收到 400 GiB。对象标记删除后立即从统计中扣除，至少 10 分钟后才会清理 S3 数据。请为检查间隔内的新增写入、待删除对象、孤儿和未完成上传预留空间，按桶实际用量监控容量。
+`CACHE_GC_THRESHOLD` 只接受字节水位，例如 `400Gi:500Gi`。有效对象正文总量超过 500 GiB 时，按最近访问时间从旧到新回收到 400 GiB。对象标记删除后立即从统计中扣除，至少 10 分钟后才会清理 S3 数据。每批按水位回收都需要汇总有效容量，单条数据库语句的超时为 2 秒。对象量大时请关注维护中断日志和实际桶用量。请为检查间隔内的新增写入、待删除对象、孤儿和未完成上传预留空间，按桶实际用量监控容量。
 
 每个副本保留至多 8192 条元数据，默认 60 秒后重新查库，访问时间每 30 秒按 UUID 合并写回，短 TTL 会缩短这两个周期。进程退出或数据库故障可能丢失最近的访问记录，导致提前回收。其他副本可能短暂命中旧对象，HEAD 也可能返回已失效的元数据。
 
@@ -268,7 +268,7 @@ helm upgrade --install registryproxy-ha ./charts/registryproxy -f ha-values.yaml
 - S3 兼容服务可设置 `cache.ha.endpoint`、`cache.ha.pathStyle` 和 `cache.ha.prefix`。通过 `extraEnv` 补充上游、认证模式和回收策略等配置，凭据通过 `existingSecret` 注入。
 - HA 使用 StatefulSet，默认两个副本，每个 Pod 独占一个 `emptyDir`。`cache.ha.sizeLimit` 限制卷大小，应用的临时空间预留需另设。扩缩容时修改 `replicaCount` 后重新执行升级命令。
 - 公共 Service 只暴露 `service.port`。Chart 使用 Pod 名、Headless Service 和 `cache.ha.internalPort` 生成各自的 `ADVERTISE_ADDR`，排空期间仍发布内部地址。
-- `networkPolicy.enabled` 默认关闭。示例允许公共端口和探针流量，内部端口只放行同命名空间、同一 release 的 HA Pod。部署后确认网络插件执行了策略，并从组内、组外分别验证内部端口的连通性和隔离效果。
+- `networkPolicy.enabled` 默认关闭，内部接口信任可达的客户端，未启用时请通过部署网络限制访问。示例允许公共端口和探针流量，内部端口只放行同命名空间、同一 release 的 HA Pod。部署后确认网络插件执行了策略，并从组内、组外分别验证内部端口的连通性和隔离效果。
 
 ## 健康检查
 
@@ -294,11 +294,11 @@ helm upgrade --install registryproxy-ha ./charts/registryproxy -f ha-values.yaml
 
 确认新旧版本支持共用数据库及对象布局，再更新 `image.tag` 并执行 Helm 升级。逐个替换副本，每个新副本就绪后检查缓存读写和迁移日志。若出现 schema 不兼容，暂停滚动并核对版本。
 
-收到 `SIGTERM` 或 `SIGINT` 后，实例进入排空状态，停止接纳新的缓存填充和维护任务，保留在途请求和内部读取，最多等待 30 秒。Chart 为 Pod 预留 45 秒退出时间。未完成的下载由客户端重试，其他副本可在租约释放或到期后重新竞争下载。
+收到 `SIGTERM` 或 `SIGINT` 后，实例进入排空状态，停止接纳新的缓存填充和维护任务，保留在途请求和内部读取，最多等待 30 秒。排空期间，已建立的公共连接可完成下一次请求并收到 `Connection: close`，直连该实例的新业务连接收到 503。Chart 为 Pod 预留 45 秒退出时间，在 Kubernetes 1.30 及以上的 HA 模式中先等待 5 秒，让 Service 摘流。未完成的下载由客户端重试，其他副本可在租约释放或到期后重新竞争下载。
 
 ### 回切
 
-先停止向新实例分发请求并排空，使用原镜像、原配置和原缓存目录恢复旧实例，确认就绪后切回流量。需要立即恢复纯代理时，可用当前镜像显式设置 `CACHE_MODE=none`。保留 HA 数据库和 S3 前缀供核对，避免直接逆向修改 schema。
+先停止向新实例分发请求并排空，使用原镜像、原配置和原缓存目录恢复旧实例，确认就绪后切回流量。旧版本只回收 Blob，回切期间请将保留的 `manifests/` 目录计入磁盘用量。需要立即恢复纯代理时，可用当前镜像显式设置 `CACHE_MODE=none`。保留 HA 数据库和 S3 前缀供核对，避免直接逆向修改 schema。
 
 ### 撤权
 
