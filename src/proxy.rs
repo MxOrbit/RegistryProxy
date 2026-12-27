@@ -2,6 +2,7 @@ mod bridge;
 pub(crate) use bridge::Bridge;
 mod cached;
 pub(crate) use cached::object_headers;
+mod denial;
 mod pagination;
 pub(crate) mod protocol;
 mod query;
@@ -32,9 +33,10 @@ use tracing::{debug, warn};
 use crate::{
     AppState,
     cache::is_digest_hex,
-    config::{DOCKER_HUB, UpstreamCredential},
+    config::{DOCKER_HUB, TargetError, UpstreamCredential},
 };
 
+use denial::Reason;
 use protocol::Source;
 pub(crate) use token::TokenCache;
 
@@ -63,12 +65,21 @@ pub(crate) async fn handle(State(state): State<AppState>, req: Request) -> Respo
     if ping && state.config.bridge.is_some() && client_query.is_none() {
         return registry_ping(&parts.method);
     }
-    let Ok(upstream) =
-        state
-            .config
-            .resolve_target(client_query, Some(&host), protocol::is_peer(&parts.headers))
-    else {
-        return Source::Unsupported.mark(denied_response("upstream registry not allowed"));
+    let upstream = match state.config.resolve_target(
+        client_query,
+        Some(&host),
+        protocol::is_peer(&parts.headers),
+    ) {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            match error {
+                TargetError::InvalidHost => Reason::InvalidHost,
+                TargetError::NoBridgeGroup => Reason::NoBridgeGroup,
+                TargetError::NotAllowed(_) => Reason::Target,
+            }
+            .record();
+            return Source::Unsupported.mark(denied_response("upstream registry not allowed"));
+        }
     };
     if ping {
         return registry_ping(&parts.method);
@@ -86,14 +97,26 @@ pub(crate) async fn handle(State(state): State<AppState>, req: Request) -> Respo
         debug!(method=%parts.method,status=response.status().as_u16(),bytes,elapsed_ms=started.elapsed().as_millis(),"response headers ready");
     }
     match result {
-        Ok(response) => Source::Origin.mark(response),
+        Ok(response) => {
+            if response.status() == StatusCode::FORBIDDEN {
+                if state.config.bridge.is_some() {
+                    Reason::BridgeOrigin.record();
+                } else {
+                    Reason::Origin.record();
+                }
+            }
+            Source::Origin.mark(response)
+        }
         Err(UpstreamError::InvalidTarget) => invalid_target_response(),
-        Err(UpstreamError::Bridge(status, retry)) => bridge::error_response(status, retry),
+        Err(UpstreamError::Bridge(status, retry)) => {
+            let response = bridge::error_response(status, retry);
+            if response.status() == StatusCode::FORBIDDEN {
+                Reason::Bridge.record();
+            }
+            response
+        }
         Err(UpstreamError::AccessDenied(reason)) => {
-            warn!(
-                upstream = proxy.upstream,
-                "upstream authentication failed: {reason}"
-            );
+            Reason::Authentication.record();
             Source::Origin.mark(denied_response(reason))
         }
         Err(UpstreamError::Transport(reason)) => {

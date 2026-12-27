@@ -320,6 +320,8 @@ See the [chart guide](charts/registryproxy/README.md) for version pinning, upgra
 
 两项探针均无需认证。PostgreSQL 或 S3 故障时代理仍可就绪，受影响的请求在发出响应头前尽量回源，依赖恢复后自动重试缓存。传输中断时客户端需重新拉取。
 
+最终返回的 403 按原因在进程内累计，`registry access denied` 每种原因每分钟最多记录一次，`total` 包含限频期间的拒绝。可用 `invalid_registry_host`、`no_matching_bridge_group` 和 `target_not_allowed` 区分本地目标校验失败的原因。
+
 静态配置错误会导致启动失败。数据库迁移版本或校验和不匹配时，程序记录错误并保留普通代理服务。排查时可临时设置 `RUST_LOG=info,registry_proxy=debug`，通过摘要或对象 UUID 核对缓存命中、合并下载、透传及清理日志。分享日志前请移除连接串、凭据和签名 URL。
 
 ## 反向代理

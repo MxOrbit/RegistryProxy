@@ -15,6 +15,13 @@ pub(crate) use upstream_auth::UpstreamCredential;
 
 pub const DOCKER_HUB: &str = "registry-1.docker.io";
 
+#[derive(Debug)]
+pub(crate) enum TargetError {
+    InvalidHost,
+    NoBridgeGroup,
+    NotAllowed(String),
+}
+
 const DEFAULT_ROUTES: &[(&str, &str)] = &[
     ("quay", "quay.io"),
     ("gcr", "gcr.io"),
@@ -305,6 +312,11 @@ impl Config {
         host: Option<&str>,
     ) -> Result<String, String> {
         self.resolve_target(query, host, false)
+            .map_err(|error| match error {
+                TargetError::InvalidHost => "invalid registry host".into(),
+                TargetError::NoBridgeGroup => "no matching bridge group".into(),
+                TargetError::NotAllowed(ns) => ns,
+            })
     }
 
     pub(crate) fn resolve_target(
@@ -312,7 +324,7 @@ impl Config {
         query: Option<&str>,
         host: Option<&str>,
         peer: bool,
-    ) -> Result<String, String> {
+    ) -> Result<String, TargetError> {
         let mut ns = None;
         let mut hubhost = None;
         for (key, value) in form_urlencoded::parse(query.unwrap_or("").as_bytes()) {
@@ -325,7 +337,7 @@ impl Config {
 
         let target = if let Some(ns) = ns.filter(|value| !value.is_empty()) {
             if self.bridge.is_some() {
-                bridge::registry(&ns).ok_or("invalid registry host")?
+                bridge::registry(&ns).ok_or(TargetError::InvalidHost)?
             } else {
                 let target = if ns.eq_ignore_ascii_case("docker.io") {
                     DOCKER_HUB.to_string()
@@ -338,7 +350,7 @@ impl Config {
                 if peer && let Some(host) = self.peer_registry(&target) {
                     return Ok(host);
                 }
-                return Err(ns);
+                return Err(TargetError::NotAllowed(ns));
             }
         } else if self.mode == Mode::Route {
             let hostname = match hubhost.filter(|value| !value.is_empty()) {
@@ -356,7 +368,7 @@ impl Config {
         };
 
         if self.bridge.is_some() && self.bridge_groups(&target).next().is_none() {
-            return Err("no matching bridge group".into());
+            return Err(TargetError::NoBridgeGroup);
         }
         Ok(target)
     }

@@ -39,6 +39,9 @@ def provenance():
             code, headers, _ = f.request(endpoint, CATALOG + suffix, headers=header)
             assert (code, headers.get(RESULT)) == (status, result), (code, headers)
             assert HOP not in headers
+        logs = remote.log.read_text()
+        assert logs.count("target_not_allowed") == 1 and logs.count("upstream_denied") == 1
+        assert "denied.test" not in logs
         source.add(CATALOG, b"failed", {RESULT: "entry"}, 503)
         code, headers, _ = f.request(endpoint, CATALOG, headers=hop)
         assert (code, headers[RESULT]) == (503, "origin")
@@ -175,6 +178,11 @@ def canonical_peers():
         local = lab.start(CACHE_MODE="none", TEST_CA=str(f.ca), BRIDGE_CONFIG=json.dumps(config))
         assert f.request(local, "/v2/")[0] == 200
         assert f.request(local, CATALOG)[0] == 403
+        assert f.request(local, CATALOG + "?ns=invalid%2Fprivate-marker")[0] == 403
+        assert f.request(local, CATALOG)[0] == 403
+        logs = local.log.read_text()
+        assert logs.count("no_matching_bridge_group") == 1
+        assert logs.count("invalid_registry_host") == 1 and "private-marker" not in logs
         assert not f.trace
         private = CATALOG+"?ns=PRIVATE.TEST:443"
         assert f.request(local, private, headers={"User-Agent":"excluded"})[0] == 404
