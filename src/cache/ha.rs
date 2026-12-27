@@ -213,7 +213,7 @@ impl Ha {
                     Err(_) => Err(ReadError::Unavailable),
                 }
             }
-            Err(StoreError::Failed) => Err(ReadError::Unavailable),
+            Err(_) => Err(ReadError::Unavailable),
         }
     }
 
@@ -235,7 +235,6 @@ impl Ha {
             ()=lease.lost()=>false,
             result=self.store.upload(&object,source)=> {
                 if result.is_err() {
-                    warn!(object_id=%id,"blob upload failed");
                     return;
                 }
                 true
@@ -252,8 +251,9 @@ impl Ha {
     }
 
     async fn discard(&self, object: &Object) {
-        if self.store.delete(&object.key, object.id).await.is_err() {
-            warn!(object_id=%object.id,"failed to clean up unpublished object");
+        let started = Instant::now();
+        if let Err(error) = self.store.delete(&object.key, object.id).await {
+            error.report("discard", object.id, started);
         }
     }
 
@@ -267,16 +267,13 @@ impl Ha {
             len: body.len() as u64,
             content_type,
         };
-        let upload = async {
-            if !matches!(self.lookup(&object.key).await, Lookup::Miss) {
-                return Ok(false);
-            }
-            self.store.put(&object, body).await.map(|_| true)
-        };
-        match timeout(MANIFEST_TIME - SQL_BUDGET, upload).await {
-            Ok(Ok(true)) => self.publish(&object).await,
-            Ok(Ok(false)) => {}
-            _ => warn!(object_id=%object.id,"manifest upload unavailable"),
+        let started = Instant::now();
+        if !matches!(self.lookup(&object.key).await, Lookup::Miss) {
+            return;
+        }
+        let deadline = started + MANIFEST_TIME - SQL_BUDGET;
+        if self.store.put(&object, body, deadline).await.is_ok() {
+            self.publish(&object).await;
         }
     }
 

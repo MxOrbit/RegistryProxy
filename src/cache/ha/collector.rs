@@ -172,11 +172,10 @@ async fn delete_due(ha: &Ha, lease: &Maintenance) -> Result<(), Error> {
             if ha.tasks.is_closed() {
                 break;
             }
+            let started = Instant::now();
             match Store::delete(&ha.store, &item.key, item.object_id).await {
                 Ok(()) | Err(StoreError::Missing) => deleted.push(item.object_id),
-                Err(StoreError::Failed) => {
-                    warn!(object_id = %item.object_id, "cache deletion deferred");
-                }
+                Err(error) => error.report("gc_delete", item.object_id, started),
             }
         }
         if !deleted.is_empty() {

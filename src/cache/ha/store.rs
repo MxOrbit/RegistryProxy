@@ -7,7 +7,7 @@ use aws_sdk_s3::{
         StalledStreamProtectionConfig, interceptors::BeforeDeserializationInterceptorContextRef,
         retry::RetryConfig, timeout::TimeoutConfig,
     },
-    error::ProvideErrorMetadata,
+    error::{ProvideErrorMetadata, SdkError},
     operation::{
         abort_multipart_upload::builders::AbortMultipartUploadFluentBuilder,
         head_object::HeadObjectOutput,
@@ -44,7 +44,47 @@ static UPLOADS: Semaphore = Semaphore::const_new(8);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum StoreError {
     Missing,
-    Failed,
+    Source,
+    Timeout,
+    Transport,
+    Http(u16),
+    InvalidResponse,
+    Unconfirmed,
+}
+
+impl StoreError {
+    fn sdk<E>(error: SdkError<E>) -> Self {
+        match error {
+            SdkError::TimeoutError(_) => Self::Timeout,
+            SdkError::DispatchFailure(failure) if failure.is_timeout() => Self::Timeout,
+            SdkError::DispatchFailure(failure) if failure.is_user() => Self::Source,
+            _ => match error.raw_response() {
+                Some(response) if !response.status().is_success() => {
+                    Self::Http(response.status().as_u16())
+                }
+                Some(_) => Self::InvalidResponse,
+                None => Self::Transport,
+            },
+        }
+    }
+
+    pub(super) fn report(self, operation: &'static str, id: Uuid, started: Instant) {
+        let reason = match self {
+            Self::Missing => return,
+            Self::Source => "upload_source",
+            Self::Transport => "s3_transport",
+            Self::Timeout => "s3_timeout",
+            Self::Http(_) => "s3_http",
+            Self::InvalidResponse => "s3_invalid_response",
+            Self::Unconfirmed => "s3_complete_unconfirmed",
+        };
+        let status = if let Self::Http(code) = self {
+            Some(code)
+        } else {
+            None
+        };
+        warn!(operation, reason, status, object_id = %id, elapsed_ms = started.elapsed().as_millis(), "cache storage operation failed");
+    }
 }
 
 pub(super) struct Store {
@@ -59,7 +99,7 @@ pub(super) struct Store {
 async fn first<T>(request: impl Future<Output = T>) -> Result<T, StoreError> {
     timeout(FIRST, request.with_subscriber(Dispatch::none()))
         .await
-        .map_err(|_| StoreError::Failed)
+        .map_err(|_| StoreError::Timeout)
 }
 
 #[derive(Debug)]
@@ -133,6 +173,21 @@ impl Store {
         object: &Object,
         range: Option<Range<u64>>,
     ) -> Result<Body, StoreError> {
+        let started = Instant::now();
+        match self.open(object, range).await {
+            Ok((body, length)) => Ok(observed_body(body, length, object.id, started)),
+            Err(error) => {
+                error.report("get", object.id, started);
+                Err(error)
+            }
+        }
+    }
+
+    async fn open(
+        &self,
+        object: &Object,
+        range: Option<Range<u64>>,
+    ) -> Result<(ByteStream, u64), StoreError> {
         let read = Read::new(object.len, range)?;
         let response = first(async {
             self.client()
@@ -155,13 +210,13 @@ impl Store {
                     {
                         StoreError::Missing
                     } else {
-                        StoreError::Failed
+                        StoreError::sdk(error)
                     }
                 })
         })
         .await??;
         read.check(response.content_length(), response.content_range())?;
-        Ok(checked_body(response.body, read.length))
+        Ok((response.body, read.length))
     }
 
     pub(super) async fn delete(&self, key: &CacheKey, id: Uuid) -> Result<(), StoreError> {
@@ -179,16 +234,40 @@ impl Store {
             if error.as_service_error().and_then(|err| err.code()) == Some("NoSuchKey") {
                 Ok(())
             } else {
-                Err(StoreError::Failed)
+                Err(StoreError::sdk(error))
             }
         })
     }
 
-    pub(super) async fn put(&self, object: &Object, body: Bytes) -> Result<(), StoreError> {
-        if body.len() as u64 != object.len {
-            return Err(StoreError::Failed);
+    async fn write(
+        &self,
+        operation: &'static str,
+        id: Uuid,
+        work: impl Future<Output = Result<(), StoreError>>,
+    ) -> Result<(), StoreError> {
+        let started = Instant::now();
+        let result = work.await;
+        if let Err(error) = result {
+            error.report(operation, id, started);
         }
-        self.put_body(object, Payload::Memory(body)).await
+        result
+    }
+
+    pub(super) async fn put(
+        &self,
+        object: &Object,
+        body: Bytes,
+        deadline: Instant,
+    ) -> Result<(), StoreError> {
+        self.write("put_manifest", object.id, async {
+            if body.len() as u64 != object.len {
+                return Err(StoreError::Source);
+            }
+            timeout_at(deadline, self.put_body(object, Payload::Memory(body)))
+                .await
+                .map_err(|_| StoreError::Timeout)?
+        })
+        .await
     }
 
     async fn put_body(&self, object: &Object, payload: Payload) -> Result<(), StoreError> {
@@ -199,30 +278,33 @@ impl Store {
             .bucket(&self.bucket)
             .key(self.path(&object.key, object.id))
             .content_length(object.len as i64);
-        transfer(payload, 0..object.len, |body| {
+        transfer(payload, 0..object.len, |body| async move {
             request
                 .body(body)
                 .customize()
                 .interceptor(ExpectStatus(200))
                 .send()
+                .await
+                .map_err(StoreError::sdk)
         })
         .await?;
         Ok(())
     }
 
-    pub(super) async fn upload(
-        &self,
-        object: &Object,
-        mut source: Source,
-    ) -> Result<(), StoreError> {
+    pub(super) async fn upload(&self, object: &Object, source: Source) -> Result<(), StoreError> {
+        self.write("upload_blob", object.id, self.upload_blob(object, source))
+            .await
+    }
+
+    async fn upload_blob(&self, object: &Object, mut source: Source) -> Result<(), StoreError> {
         if source.len != object.len {
-            return Err(StoreError::Failed);
+            return Err(StoreError::Source);
         }
         let size = part_size(object.len)?;
         source
             .wait_for(size.min(object.len))
             .await
-            .map_err(|_| StoreError::Failed)?;
+            .map_err(|_| StoreError::Source)?;
         if object.len <= size {
             return self.put_body(object, Payload::File(source)).await;
         }
@@ -237,11 +319,11 @@ impl Store {
                 .send(),
         )
         .await?
-        .map_err(|_| StoreError::Failed)?;
+        .map_err(StoreError::sdk)?;
         let upload_id = created
             .upload_id()
             .filter(|id| !id.is_empty())
-            .ok_or(StoreError::Failed)?;
+            .ok_or(StoreError::InvalidResponse)?;
         let mut guard = AbortGuard {
             id: object.id,
             request: Some(
@@ -278,7 +360,7 @@ impl Store {
                 async move {
                     let start = index * size;
                     let end = (start + size).min(length);
-                    source.wait_for(end).await.map_err(|_| StoreError::Failed)?;
+                    source.wait_for(end).await.map_err(|_| StoreError::Source)?;
                     let number = (index + 1) as i32;
                     let request = client
                         .upload_part()
@@ -287,7 +369,7 @@ impl Store {
                         .upload_id(upload_id)
                         .part_number(number)
                         .content_length((end - start) as i64);
-                    let part = transfer(Payload::File(source), start..end, |body| {
+                    let part = transfer(Payload::File(source), start..end, |body| async move {
                         request
                             .body(body)
                             .customize()
@@ -297,12 +379,14 @@ impl Store {
                             )
                             .interceptor(ExpectStatus(200))
                             .send()
+                            .await
+                            .map_err(StoreError::sdk)
                     })
                     .await?;
                     let tag = part
                         .e_tag()
                         .filter(|tag| !tag.is_empty())
-                        .ok_or(StoreError::Failed)?;
+                        .ok_or(StoreError::InvalidResponse)?;
                     Ok::<_, StoreError>(
                         CompletedPart::builder()
                             .part_number(number)
@@ -317,7 +401,7 @@ impl Store {
             source
                 .wait_for(length)
                 .await
-                .map_err(|_| StoreError::Failed)
+                .map_err(|_| StoreError::Source)
         };
         let (mut parts, ()) = tokio::try_join!(parts, verified)?;
         parts.sort_unstable_by_key(CompletedPart::part_number);
@@ -351,11 +435,11 @@ impl Store {
                         || (status == 200 && error.as_service_error().is_some())
                 }) =>
             {
-                Err(StoreError::Failed)
+                Err(StoreError::sdk(error))
             }
             _ => {
                 let Ok(Some(head)) = timeout_at(deadline, self.confirm(client, path)).await else {
-                    return Err(StoreError::Failed);
+                    return Err(StoreError::Unconfirmed);
                 };
                 Read::new(length, None)?.check(head.content_length(), head.content_range())
             }
@@ -413,7 +497,7 @@ impl Drop for AbortGuard {
 fn part_size(length: u64) -> Result<u64, StoreError> {
     let size = PART.max(length.div_ceil(MAX_PARTS));
     if size > MAX_PART {
-        return Err(StoreError::Failed);
+        return Err(StoreError::Source);
     }
     Ok(size)
 }
@@ -424,15 +508,15 @@ enum Payload {
     File(Source),
 }
 
-async fn transfer<Output, Error, Request>(
+async fn transfer<Output, Request>(
     payload: Payload,
     range: Range<u64>,
     send: impl FnOnce(ByteStream) -> Request,
 ) -> Result<Output, StoreError>
 where
-    Request: Future<Output = Result<Output, Error>>,
+    Request: Future<Output = Result<Output, StoreError>>,
 {
-    let _slot = UPLOADS.acquire().await.map_err(|_| StoreError::Failed)?;
+    let _slot = UPLOADS.acquire().await.map_err(|_| StoreError::Source)?;
     let (progress, mut changes) = watch::channel((Instant::now() + FIRST, range.is_empty()));
     let body = if range.is_empty() {
         ByteStream::from(Bytes::new())
@@ -470,12 +554,13 @@ where
             biased;
             _ = changes.changed() => continue,
             result = &mut request => {
+                let output = result?;
                 if !progress.borrow().1 {
-                    return Err(StoreError::Failed);
+                    return Err(StoreError::InvalidResponse);
                 }
-                return result.map_err(|_| StoreError::Failed);
+                return Ok(output);
             }
-            _ = tokio::time::sleep_until(deadline) => return Err(StoreError::Failed),
+            _ = tokio::time::sleep_until(deadline) => return Err(StoreError::Timeout),
         }
     }
 }
@@ -496,7 +581,7 @@ impl Read {
             });
         };
         if range.is_empty() || range.end > length {
-            return Err(StoreError::Failed);
+            return Err(StoreError::Source);
         }
         let span = format!("{}-{}", range.start, range.end - 1);
         Ok(Self {
@@ -510,7 +595,7 @@ impl Read {
         if length.and_then(|value| u64::try_from(value).ok()) != Some(self.length)
             || content_range != self.content_range.as_deref()
         {
-            return Err(StoreError::Failed);
+            return Err(StoreError::InvalidResponse);
         }
         Ok(())
     }
@@ -531,26 +616,41 @@ async fn next_chunk(body: &mut ByteStream) -> io::Result<Option<Bytes>> {
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "S3 response stalled"))?
 }
 
-fn checked_body(body: ByteStream, length: u64) -> Body {
+async fn checked_chunk(body: &mut ByteStream, remaining: &mut u64) -> io::Result<Option<Bytes>> {
+    let bytes = if *remaining == 0 {
+        None
+    } else {
+        let chunk = next_chunk(body)
+            .await?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "short S3 response"))?;
+        *remaining = remaining
+            .checked_sub(chunk.len() as u64)
+            .ok_or_else(|| io::Error::other("oversized S3 response"))?;
+        Some(chunk)
+    };
+    if *remaining == 0 && next_chunk(body).await?.is_some() {
+        return Err(io::Error::other("oversized S3 response"));
+    }
+    Ok(bytes)
+}
+
+fn observed_body(body: ByteStream, length: u64, id: Uuid, started: Instant) -> Body {
     Body::from_stream(stream::try_unfold(
-        (body, length),
-        move |(mut body, remaining)| async move {
-            if remaining == 0 {
-                if length == 0 && next_chunk(&mut body).await?.is_some() {
-                    return Err(io::Error::other("oversized S3 response"));
-                }
+        (body, length, false),
+        move |(mut body, mut remaining, done)| async move {
+            if done {
                 return Ok::<_, io::Error>(None);
             }
-            let bytes = next_chunk(&mut body)
-                .await?
-                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "short S3 response"))?;
-            let remaining = remaining
-                .checked_sub(bytes.len() as u64)
-                .ok_or_else(|| io::Error::other("oversized S3 response"))?;
-            if remaining == 0 && next_chunk(&mut body).await?.is_some() {
-                return Err(io::Error::other("oversized S3 response"));
-            }
-            Ok(Some((bytes, (body, remaining))))
+            let result = checked_chunk(&mut body, &mut remaining).await;
+            let bytes = result.inspect_err(|error| {
+                let reason = if error.kind() == io::ErrorKind::TimedOut {
+                    "s3_body_timeout"
+                } else {
+                    "s3_body_interrupted"
+                };
+                warn!(operation = "get", reason, object_id = %id, elapsed_ms = started.elapsed().as_millis(), "cache storage operation failed");
+            })?;
+            Ok(bytes.map(|bytes| (bytes, (body, remaining, remaining == 0))))
         },
     ))
 }
@@ -560,6 +660,10 @@ mod tests {
     use axum::body::to_bytes;
 
     use super::*;
+
+    fn checked_body(body: ByteStream, length: u64) -> Body {
+        observed_body(body, length, Uuid::nil(), Instant::now())
+    }
 
     #[test]
     fn validate_partial_and_full_responses() {
@@ -585,8 +689,8 @@ mod tests {
         assert_eq!(part_size(PART * MAX_PARTS), Ok(PART));
         assert_eq!(part_size(PART * MAX_PARTS + 1), Ok(PART + 1));
         assert_eq!(part_size(MAX_PART * MAX_PARTS), Ok(MAX_PART));
-        assert_eq!(part_size(MAX_PART * MAX_PARTS + 1), Err(StoreError::Failed));
-        assert_eq!(part_size(u64::MAX), Err(StoreError::Failed));
+        assert_eq!(part_size(MAX_PART * MAX_PARTS + 1), Err(StoreError::Source));
+        assert_eq!(part_size(u64::MAX), Err(StoreError::Source));
     }
 
     #[tokio::test]
@@ -624,7 +728,7 @@ mod tests {
                 assert_eq!(stream.try_next().await.unwrap().unwrap().as_ref(), &[2]);
                 assert!(stream.try_next().await.unwrap().is_none());
             }
-            Ok::<_, ()>(())
+            Ok::<_, StoreError>(())
         })
         .await;
         assert_eq!(result, Ok(()));
@@ -634,7 +738,7 @@ mod tests {
     async fn empty_upload_succeeds_but_early_success_is_rejected() {
         for length in [0, 1] {
             let payload = Payload::Memory(Bytes::from_static(b"x"));
-            let result = transfer(payload, 0..length, |_| async { Ok::<_, ()>(()) }).await;
+            let result = transfer(payload, 0..length, |_| async { Ok::<_, StoreError>(()) }).await;
             assert_eq!(result.is_ok(), length == 0);
         }
     }
