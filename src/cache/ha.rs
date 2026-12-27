@@ -129,8 +129,12 @@ impl Ha {
         tokio::spawn(collector::run(Arc::downgrade(self), config.clone()));
     }
 
+    pub(crate) fn read_paused(&self) -> bool {
+        self.store.read_paused()
+    }
+
     pub(super) fn fill_paused(&self) -> bool {
-        self.db.reads.blocked() || self.db.writes.blocked()
+        self.db.reads.blocked() || self.db.writes.blocked() || self.store.fill_paused()
     }
 
     pub(super) async fn lookup(&self, key: &CacheKey) -> Lookup {

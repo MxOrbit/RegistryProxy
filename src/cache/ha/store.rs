@@ -1,4 +1,4 @@
-use std::{io, ops::Range, time::Duration};
+use std::{io, ops::Range, sync::Arc, time::Duration};
 
 use aws_sdk_s3::{
     Client,
@@ -24,7 +24,10 @@ use tokio::{
 use tracing::{Dispatch, instrument::WithSubscriber, warn};
 use uuid::Uuid;
 
-use super::coordination::Object;
+use super::{
+    circuit::{Attempt, Circuit},
+    coordination::Object,
+};
 use crate::{
     cache::{CacheKey, Kind, Source},
     config::HaConfig,
@@ -50,6 +53,7 @@ pub(super) enum StoreError {
     Http(u16),
     InvalidResponse,
     Unconfirmed,
+    Open,
 }
 
 impl StoreError {
@@ -70,7 +74,7 @@ impl StoreError {
 
     pub(super) fn report(self, operation: &'static str, id: Uuid, started: Instant) {
         let reason = match self {
-            Self::Missing => return,
+            Self::Missing | Self::Open => return,
             Self::Source => "upload_source",
             Self::Transport => "s3_transport",
             Self::Timeout => "s3_timeout",
@@ -94,6 +98,8 @@ pub(super) struct Store {
     endpoint: Option<String>,
     path_style: bool,
     client: OnceCell<Client>,
+    reads: Arc<Circuit>,
+    writes: Arc<Circuit>,
 }
 
 async fn first<T>(request: impl Future<Output = T>) -> Result<T, StoreError> {
@@ -133,6 +139,8 @@ impl Store {
             endpoint: config.endpoint.clone(),
             path_style: config.path_style,
             client: OnceCell::new(),
+            reads: Circuit::new("s3_read"),
+            writes: Circuit::new("s3_write"),
         }
     }
 
@@ -168,15 +176,25 @@ impl Store {
         format!("{}{directory}/sha256/{}/{id}", self.prefix, key.hex)
     }
 
+    pub(super) fn read_paused(&self) -> bool {
+        self.reads.blocked()
+    }
+
+    pub(super) fn fill_paused(&self) -> bool {
+        self.read_paused() || self.writes.blocked()
+    }
+
     pub(super) async fn get(
         &self,
         object: &Object,
         range: Option<Range<u64>>,
     ) -> Result<Body, StoreError> {
+        let attempt = self.reads.admit().ok_or(StoreError::Open)?;
         let started = Instant::now();
         match self.open(object, range).await {
-            Ok((body, length)) => Ok(observed_body(body, length, object.id, started)),
+            Ok((body, length)) => Ok(observed_body(body, length, attempt, object.id, started)),
             Err(error) => {
+                attempt.finish(error == StoreError::Missing);
                 error.report("get", object.id, started);
                 Err(error)
             }
@@ -245,8 +263,12 @@ impl Store {
         id: Uuid,
         work: impl Future<Output = Result<(), StoreError>>,
     ) -> Result<(), StoreError> {
+        let attempt = self.writes.admit().ok_or(StoreError::Open)?;
         let started = Instant::now();
         let result = work.await;
+        if result != Err(StoreError::Source) {
+            attempt.finish(result.is_ok());
+        }
         if let Err(error) = result {
             error.report(operation, id, started);
         }
@@ -634,14 +656,27 @@ async fn checked_chunk(body: &mut ByteStream, remaining: &mut u64) -> io::Result
     Ok(bytes)
 }
 
-fn observed_body(body: ByteStream, length: u64, id: Uuid, started: Instant) -> Body {
+// Only a verified EOF closes a half-open circuit. Client cancellation drops
+// the attempt without counting a backend failure.
+fn observed_body(
+    body: ByteStream,
+    length: u64,
+    attempt: Attempt,
+    id: Uuid,
+    started: Instant,
+) -> Body {
     Body::from_stream(stream::try_unfold(
-        (body, length, false),
-        move |(mut body, mut remaining, done)| async move {
-            if done {
+        (body, length, Some(attempt)),
+        move |(mut body, mut remaining, mut attempt)| async move {
+            let Some(active) = attempt.take() else {
                 return Ok::<_, io::Error>(None);
-            }
+            };
             let result = checked_chunk(&mut body, &mut remaining).await;
+            if remaining == 0 || result.is_err() {
+                active.finish(result.is_ok());
+            } else {
+                attempt = Some(active);
+            }
             let bytes = result.inspect_err(|error| {
                 let reason = if error.kind() == io::ErrorKind::TimedOut {
                     "s3_body_timeout"
@@ -650,7 +685,7 @@ fn observed_body(body: ByteStream, length: u64, id: Uuid, started: Instant) -> B
                 };
                 warn!(operation = "get", reason, object_id = %id, elapsed_ms = started.elapsed().as_millis(), "cache storage operation failed");
             })?;
-            Ok(bytes.map(|bytes| (bytes, (body, remaining, remaining == 0))))
+            Ok(bytes.map(|bytes| (bytes, (body, remaining, attempt))))
         },
     ))
 }
@@ -662,7 +697,14 @@ mod tests {
     use super::*;
 
     fn checked_body(body: ByteStream, length: u64) -> Body {
-        observed_body(body, length, Uuid::nil(), Instant::now())
+        let circuit = Circuit::new("read");
+        observed_body(
+            body,
+            length,
+            circuit.admit().unwrap(),
+            Uuid::nil(),
+            Instant::now(),
+        )
     }
 
     #[test]

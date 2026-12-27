@@ -76,6 +76,9 @@ impl Proxy<'_> {
         if self.method == Method::HEAD && range.is_some() {
             return self.bypass(path, "head_range").await;
         }
+        if self.method == Method::GET && cache.ha().is_some_and(|ha| ha.read_paused()) {
+            return self.bypass(path, "storage").await;
+        }
         if let Target::Digest(key) = &target {
             for attempt in 0..2 {
                 match cache.lookup(key).await {
