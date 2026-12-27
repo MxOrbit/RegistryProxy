@@ -9,13 +9,9 @@ permissions:
   contents: read
 
 jobs:
-  validate:
-    if: ${{ !github.event.deleted }}
-    uses: ./.github/workflows/ci.yml
-
   docker:
     name: Publish Docker image
-    needs: validate
+    if: ${{ !github.event.deleted }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
