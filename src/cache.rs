@@ -113,7 +113,10 @@ impl Cache {
 
     pub(crate) fn is_paused(&self) -> bool {
         self.tasks.is_closed()
-            || matches!(&self.backend, Backend::Local(local) if local.is_paused())
+            || match &self.backend {
+                Backend::Local(local) => local.is_paused(),
+                Backend::Ha(ha) => ha.fill_paused(),
+            }
     }
 
     fn write_error(&self, reason: &str) {

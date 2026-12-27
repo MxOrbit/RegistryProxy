@@ -121,9 +121,15 @@ pub(super) async fn run(ha: Weak<Ha>, period: Duration) {
         if ha.tasks.is_closed() {
             return;
         }
+        if ha.db.reads.blocked() || ha.db.writes.blocked() {
+            continue;
+        }
         let snapshot = ha.hot.snapshot();
         for batch in snapshot.chunks(BATCH) {
-            if db::run("touch", flush(&ha.db, batch)).await.is_err() {
+            if db::run(&ha.db.writes, "touch", flush(&ha.db, batch))
+                .await
+                .is_err()
+            {
                 break;
             }
         }

@@ -1,3 +1,4 @@
+mod circuit;
 mod collector;
 mod coordination;
 mod db;
@@ -128,12 +129,16 @@ impl Ha {
         tokio::spawn(collector::run(Arc::downgrade(self), config.clone()));
     }
 
+    pub(super) fn fill_paused(&self) -> bool {
+        self.db.reads.blocked() || self.db.writes.blocked()
+    }
+
     pub(super) async fn lookup(&self, key: &CacheKey) -> Lookup {
         if let Some(object) = self.hot.get(key) {
             return Lookup::Remote(Remote::Object(object));
         }
         let started = Instant::now();
-        match db::run("lookup", self.db.lookup(key)).await {
+        match db::run(&self.db.reads, "lookup", self.db.lookup(key)).await {
             Ok(Some(object)) => {
                 self.hot.insert(&object, started);
                 Lookup::Remote(Remote::Object(object))
@@ -149,7 +154,12 @@ impl Ha {
         id: Uuid,
         cache: Weak<Cache>,
     ) -> Result<Lease, Lookup> {
-        let claim = db::run("claim", self.db.claim(key, id, &self.address, LEASE)).await;
+        let claim = db::run(
+            &self.db.writes,
+            "claim",
+            self.db.claim(key, id, &self.address, LEASE),
+        )
+        .await;
         match claim {
             Ok(Claim::Owned(end)) if end > Instant::now() => {
                 let (signal, deadline) = watch::channel(Some(end));
@@ -208,7 +218,7 @@ impl Ha {
             Ok(body) => Ok(body),
             Err(StoreError::Missing) => {
                 self.hot.invalidate(object);
-                match db::run("invalidate", self.db.invalidate(object.id)).await {
+                match db::run(&self.db.writes, "invalidate", self.db.invalidate(object.id)).await {
                     Ok(()) => Err(ReadError::Missing),
                     Err(_) => Err(ReadError::Unavailable),
                 }
@@ -278,11 +288,12 @@ impl Ha {
     }
 
     async fn publish(&self, object: &Object) {
-        match db::run("publish", self.db.publish(object)).await {
+        match db::run(&self.db.writes, "publish", self.db.publish(object)).await {
             Ok(true) => {
                 debug!(object_id=%object.id,kind=object.key.kind.as_str(),bytes=object.len,"published cached object")
             }
-            Ok(false) => self.discard(object).await,
+            // Admission failed before any SQL ran, so this UUID cannot be referenced.
+            Ok(false) | Err(db::Failure::Open) => self.discard(object).await,
             _ => {
                 let referenced = timeout(SQL_BUDGET, self.db.referenced(object.id)).await;
                 warn!(object_id=%object.id,confirmed=matches!(referenced,Ok(Ok(true))),"uncertain publication, retained object");

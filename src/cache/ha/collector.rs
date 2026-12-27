@@ -66,6 +66,9 @@ async fn cycle(
     config: &CacheConfig,
     reconcile_interval: Duration,
 ) -> Result<(), &'static str> {
+    if ha.db.reads.blocked() || ha.db.writes.blocked() {
+        return Ok(());
+    }
     let acquired = db::timed(Maintenance::acquire(&ha.db, ha.policy.lease)).await?;
     let Some(lease) = acquired else {
         return Ok(());

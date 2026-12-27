@@ -18,7 +18,7 @@ use tokio::{
 };
 use tracing::{Dispatch, dispatcher, instrument::WithSubscriber};
 
-use super::SQL_BUDGET;
+use super::{SQL_BUDGET, circuit::Circuit};
 use crate::cache::hex;
 
 pub(crate) const MAX_CONNECTIONS: u32 = 8;
@@ -29,6 +29,8 @@ const MIGRATIONS: &[&str] = &[include_str!("schema.sql")];
 #[derive(Clone)]
 pub(crate) struct Db {
     pool: PgPool,
+    pub(super) reads: Arc<Circuit>,
+    pub(super) writes: Arc<Circuit>,
     ready: Arc<AtomicBool>,
     probe: Arc<Semaphore>,
 }
@@ -100,12 +102,25 @@ pub(super) fn reason(error: &Error) -> &'static str {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) enum Failure {
+    Open,
+    Failed,
+}
+
 pub(super) async fn run<T>(
+    circuit: &Arc<Circuit>,
     operation: &'static str,
     work: impl Future<Output = Result<T, Error>>,
-) -> Result<T, ()> {
+) -> Result<T, Failure> {
+    let attempt = circuit.admit().ok_or(Failure::Open)?;
     let started = Instant::now();
     let result = timed(work).await;
+    // Concurrent requests rejected by the startup gate never reached PostgreSQL.
+    if matches!(result, Err("db_probe_busy")) {
+        return Err(Failure::Failed);
+    }
+    attempt.finish(result.is_ok());
     result.map_err(|reason| {
         tracing::warn!(
             operation,
@@ -113,6 +128,7 @@ pub(super) async fn run<T>(
             elapsed_ms = started.elapsed().as_millis(),
             "cache database operation failed"
         );
+        Failure::Failed
     })
 }
 
@@ -160,6 +176,8 @@ impl Db {
             .connect_lazy_with(options);
         Ok(Self {
             pool,
+            reads: Circuit::new("postgres_read"),
+            writes: Circuit::new("postgres_write"),
             ready: Arc::new(AtomicBool::new(false)),
             probe: Arc::new(Semaphore::new(1)),
         })
@@ -282,7 +300,18 @@ async fn pending<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{migrations, pending_migrations};
+    use super::{Db, Failure, migrations, pending_migrations, run};
+
+    #[tokio::test]
+    async fn startup_probe_contention_does_not_trip_the_read_circuit() {
+        let db = Db::new("postgres://localhost/test").unwrap();
+        let _probing = db.probe.try_acquire().unwrap();
+        for _ in 0..4 {
+            let result = run(&db.reads, "lookup", db.begin()).await;
+            assert!(matches!(result, Err(Failure::Failed)));
+        }
+        assert!(!db.reads.blocked());
+    }
 
     #[test]
     fn valid_history_leaves_only_the_unapplied_suffix() {
