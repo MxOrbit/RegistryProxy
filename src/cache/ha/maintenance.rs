@@ -74,11 +74,11 @@ impl Maintenance {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(remaining) = remaining else {
-            tx.commit().await?;
+            super::db::commit(tx).await?;
             return Ok(None);
         };
         let deadline = deadline(start, remaining)?;
-        tx.commit().await?;
+        super::db::commit(tx).await?;
         ensure_live(deadline)?;
         Ok(Some(Self {
             db: db.clone(),

@@ -1,11 +1,11 @@
 use std::{sync::Weak, time::Duration};
 
 use sqlx::Error;
-use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
+use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use tracing::warn;
 
 use super::{
-    Ha, SQL_BUDGET,
+    Ha, db,
     maintenance::{BATCH_SIZE, Maintenance},
     scan,
     store::{Store, StoreError},
@@ -43,11 +43,14 @@ pub(super) async fn run(ha: Weak<Ha>, config: CacheConfig) {
             return;
         }
         let poll = config.gc_interval.min(active.policy.lease / 3);
-        if cycle(&active, &config, settings.reconcile_interval)
-            .await
-            .is_err()
-        {
-            warn!("shared cache maintenance interrupted");
+        let started = Instant::now();
+        if let Err(reason) = cycle(&active, &config, settings.reconcile_interval).await {
+            warn!(
+                operation = "maintenance",
+                reason,
+                elapsed_ms = started.elapsed().as_millis(),
+                "shared cache maintenance interrupted"
+            );
         }
         if active.tasks.is_closed() {
             return;
@@ -58,10 +61,12 @@ pub(super) async fn run(ha: Weak<Ha>, config: CacheConfig) {
     }
 }
 
-async fn cycle(ha: &Ha, config: &CacheConfig, reconcile_interval: Duration) -> Result<(), Error> {
-    let acquired = timeout(SQL_BUDGET, Maintenance::acquire(&ha.db, ha.policy.lease))
-        .await
-        .map_err(|_| Error::PoolTimedOut)??;
+async fn cycle(
+    ha: &Ha,
+    config: &CacheConfig,
+    reconcile_interval: Duration,
+) -> Result<(), &'static str> {
+    let acquired = db::timed(Maintenance::acquire(&ha.db, ha.policy.lease)).await?;
     let Some(lease) = acquired else {
         return Ok(());
     };
@@ -70,9 +75,10 @@ async fn cycle(ha: &Ha, config: &CacheConfig, reconcile_interval: Duration) -> R
     tracing::debug!(%round,"cache maintenance started");
     tokio::select! {
         biased;
-        result = renew(ha, &lease) => result?,
-        result = collect(ha, &lease, config, reconcile_interval) => result?,
+        result = renew(ha, &lease) => result,
+        result = collect(ha, &lease, config, reconcile_interval) => result,
     }
+    .map_err(|error| db::reason(&error))?;
     let delay = if ha.tasks.is_closed() {
         Duration::ZERO
     } else {
@@ -80,9 +86,9 @@ async fn cycle(ha: &Ha, config: &CacheConfig, reconcile_interval: Duration) -> R
     };
     let result = timeout_at(lease.deadline(), lease.finish(delay))
         .await
-        .map_err(|_| Error::RowNotFound)?;
+        .map_err(|_| "db_lease_lost")?;
     tracing::info!(%round,success=result.is_ok(),elapsed_ms=start.elapsed().as_millis(),"cache maintenance finished");
-    result
+    result.map_err(|error| db::reason(&error))
 }
 
 async fn renew(ha: &Ha, lease: &Maintenance) -> Result<(), Error> {

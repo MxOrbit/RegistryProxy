@@ -6,7 +6,7 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use super::db::Db;
+use super::db::{self, Db};
 use crate::cache::{CacheKey, Kind};
 
 const QUERY_MARGIN: Duration = Duration::from_millis(100);
@@ -86,7 +86,7 @@ impl Db {
     pub(super) async fn lookup(&self, key: &CacheKey) -> Result<Option<Object>, Error> {
         let mut tx = self.begin().await?;
         let object = active(&mut tx, key).await?;
-        tx.commit().await?;
+        db::commit(tx).await?;
         Ok(object)
     }
 
@@ -129,7 +129,7 @@ impl Db {
         } else {
             active(&mut tx, key).await?.map_or(Claim::Retry, Claim::Hit)
         };
-        tx.commit().await?;
+        db::commit(tx).await?;
         Ok(claim)
     }
 
@@ -153,7 +153,7 @@ impl Db {
              RETURNING floor(extract(epoch FROM lease_until-clock_timestamp())*1000000)::bigint")
             .persistent(false).bind(&key.hex).bind(id).bind(duration.as_secs_f64())
             .fetch_optional(&mut *tx).await?;
-        tx.commit().await?;
+        db::commit(tx).await?;
         Ok(remaining.and_then(|micros| deadline(sent, micros)))
     }
 
@@ -168,8 +168,8 @@ impl Db {
         while until.saturating_duration_since(Instant::now()) > QUERY_MARGIN {
             match timeout_at(until, self.renew(key, id, until, duration)).await {
                 Ok(Ok(next)) if Instant::now() < until => return next,
-                Ok(Err(_)) => {
-                    warn!(object_id=%id,remaining_ms=until.saturating_duration_since(Instant::now()).as_millis(),"renewal unavailable");
+                Ok(Err(error)) => {
+                    warn!(object_id=%id,reason=db::reason(&error),remaining_ms=until.saturating_duration_since(Instant::now()).as_millis(),"renewal unavailable");
                     sleep_until(until.min(Instant::now() + delay)).await;
                     delay = (delay * 2).min(Duration::from_secs(1));
                 }
@@ -182,7 +182,7 @@ impl Db {
     pub(super) async fn release(&self, key: &CacheKey, id: Uuid) -> Result<bool, Error> {
         let mut tx = self.begin().await?;
         let removed = remove_lease(&mut tx, key, id).await?;
-        tx.commit().await?;
+        db::commit(tx).await?;
         Ok(removed)
     }
 
@@ -221,7 +221,7 @@ impl Db {
         .bind(media)
         .fetch_optional(&mut *tx)
         .await?;
-        tx.commit().await?;
+        db::commit(tx).await?;
         Ok(inserted.is_some())
     }
 
@@ -234,7 +234,7 @@ impl Db {
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
-        tx.commit().await?;
+        db::commit(tx).await?;
         Ok(exists)
     }
 
@@ -247,6 +247,6 @@ impl Db {
         .bind(id)
         .execute(&mut *tx)
         .await?;
-        tx.commit().await
+        db::commit(tx).await
     }
 }

@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -11,9 +12,13 @@ use sqlx::{
     ConnectOptions, Connection, Error, Executor, PgConnection, PgPool, Postgres, Transaction,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::Semaphore,
+    time::{Instant, timeout},
+};
 use tracing::{Dispatch, dispatcher, instrument::WithSubscriber};
 
+use super::SQL_BUDGET;
 use crate::cache::hex;
 
 pub(crate) const MAX_CONNECTIONS: u32 = 8;
@@ -65,6 +70,65 @@ fn pending_migrations<'a>(
     Some(&migrations[history.len()..])
 }
 
+// A single budget spans acquisition, queries and commit. Track the active phase
+// inside this future so a timeout never has to log SQL, connection details or parameters.
+tokio::task_local! {
+    static TIMEOUT_REASON: Cell<&'static str>;
+}
+
+pub(super) async fn commit(tx: Transaction<'_, Postgres>) -> Result<(), Error> {
+    let _ = TIMEOUT_REASON.try_with(|phase| phase.set("db_commit_timeout"));
+    tx.commit().await
+}
+
+pub(super) fn reason(error: &Error) -> &'static str {
+    match error {
+        Error::Database(error) => match error.code().as_deref() {
+            Some("55P03") => "db_lock_timeout",
+            Some("57014") => "db_query_cancelled",
+            Some("40001") => "db_serialization",
+            Some("40P01") => "db_deadlock",
+            _ => "db_server_error",
+        },
+        Error::PoolTimedOut => "db_acquire_timeout",
+        Error::PoolClosed => "db_pool_closed",
+        Error::RowNotFound => "db_lease_lost",
+        Error::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock => "db_probe_busy",
+        Error::Io(_) | Error::Tls(_) => "db_connection",
+        Error::Protocol(_) => "db_protocol",
+        _ => "db_error",
+    }
+}
+
+pub(super) async fn run<T>(
+    operation: &'static str,
+    work: impl Future<Output = Result<T, Error>>,
+) -> Result<T, ()> {
+    let started = Instant::now();
+    let result = timed(work).await;
+    result.map_err(|reason| {
+        tracing::warn!(
+            operation,
+            reason,
+            elapsed_ms = started.elapsed().as_millis(),
+            "cache database operation failed"
+        );
+    })
+}
+
+pub(super) async fn timed<T>(
+    work: impl Future<Output = Result<T, Error>>,
+) -> Result<T, &'static str> {
+    TIMEOUT_REASON
+        .scope(Cell::new("db_acquire_timeout"), async {
+            match timeout(SQL_BUDGET, work).await {
+                Ok(result) => result.map_err(|error| reason(&error)),
+                Err(_) => Err(TIMEOUT_REASON.with(Cell::get)),
+            }
+        })
+        .await
+}
+
 impl Db {
     pub(crate) fn new(url: &str) -> Result<Self, String> {
         if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
@@ -109,6 +173,7 @@ impl Db {
         &self,
         acquire: Duration,
     ) -> Result<Transaction<'static, Postgres>, Error> {
+        let _ = TIMEOUT_REASON.try_with(|phase| phase.set("db_acquire_timeout"));
         if acquire.is_zero() {
             return Err(Error::PoolTimedOut);
         }
@@ -119,7 +184,7 @@ impl Db {
                 self.probe
                     .clone()
                     .try_acquire_owned()
-                    .map_err(|_| Error::PoolTimedOut)?,
+                    .map_err(|_| Error::Io(std::io::ErrorKind::WouldBlock.into()))?,
             )
         };
         let result = timeout(acquire.min(ACQUIRE_TIMEOUT), async {
@@ -139,8 +204,9 @@ impl Db {
         {
             tracing::warn!(mode = "ha", "cache database unavailable");
         }
+        let _ = TIMEOUT_REASON.try_with(|phase| phase.set("db_query_timeout"));
         result.map_err(|error| match error {
-            Error::PoolTimedOut | Error::PoolClosed => error,
+            Error::PoolTimedOut | Error::PoolClosed | Error::Io(_) | Error::Tls(_) => error,
             _ => Error::Protocol("cache database unavailable".into()),
         })
     }

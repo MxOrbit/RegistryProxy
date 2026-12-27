@@ -115,9 +115,15 @@ impl Ha {
     }
 
     pub(crate) async fn warm(self: &Arc<Self>, config: &CacheConfig) {
-        match timeout(SQL_BUDGET, async { self.db.begin().await?.commit().await }).await {
-            Ok(Ok(())) => info!("shared cache database ready"),
-            _ => warn!("shared cache database unavailable, retrying on demand"),
+        let started = Instant::now();
+        match db::timed(async { db::commit(self.db.begin().await?).await }).await {
+            Ok(()) => info!("shared cache database ready"),
+            Err(reason) => warn!(
+                operation = "warm",
+                reason,
+                elapsed_ms = started.elapsed().as_millis(),
+                "shared cache database unavailable, retrying on demand"
+            ),
         }
         tokio::spawn(collector::run(Arc::downgrade(self), config.clone()));
     }
@@ -127,12 +133,12 @@ impl Ha {
             return Lookup::Remote(Remote::Object(object));
         }
         let started = Instant::now();
-        match timeout(SQL_BUDGET, self.db.lookup(key)).await {
-            Ok(Ok(Some(object))) => {
+        match db::run("lookup", self.db.lookup(key)).await {
+            Ok(Some(object)) => {
                 self.hot.insert(&object, started);
                 Lookup::Remote(Remote::Object(object))
             }
-            Ok(Ok(None)) => Lookup::Miss,
+            Ok(None) => Lookup::Miss,
             _ => Lookup::Unusable,
         }
     }
@@ -143,9 +149,9 @@ impl Ha {
         id: Uuid,
         cache: Weak<Cache>,
     ) -> Result<Lease, Lookup> {
-        let claim = timeout(SQL_BUDGET, self.db.claim(key, id, &self.address, LEASE)).await;
+        let claim = db::run("claim", self.db.claim(key, id, &self.address, LEASE)).await;
         match claim {
-            Ok(Ok(Claim::Owned(end))) if end > Instant::now() => {
+            Ok(Claim::Owned(end)) if end > Instant::now() => {
                 let (signal, deadline) = watch::channel(Some(end));
                 let publishing = Arc::new(AtomicBool::new(false));
                 let committing = publishing.clone();
@@ -176,8 +182,9 @@ impl Ha {
                             }
                         }
                     }
-                    if !matches!(timeout(SQL_BUDGET, db.release(&key, id)).await, Ok(Ok(_))) {
-                        warn!(object_id=%id,"download lease release failed");
+                    let started = Instant::now();
+                    if let Err(reason) = db::timed(db.release(&key, id)).await {
+                        warn!(object_id=%id,reason,elapsed_ms=started.elapsed().as_millis(),"download lease release failed");
                     }
                 });
                 Ok(Lease {
@@ -185,9 +192,9 @@ impl Ha {
                     publishing,
                 })
             }
-            Ok(Ok(Claim::Hit(object))) => Err(Lookup::Remote(Remote::Object(object))),
-            Ok(Ok(Claim::Peer { owner, id })) => Err(Lookup::Remote(Remote::Peer { owner, id })),
-            Ok(Ok(Claim::Retry)) => Err(Lookup::Retry),
+            Ok(Claim::Hit(object)) => Err(Lookup::Remote(Remote::Object(object))),
+            Ok(Claim::Peer { owner, id }) => Err(Lookup::Remote(Remote::Peer { owner, id })),
+            Ok(Claim::Retry) => Err(Lookup::Retry),
             _ => Err(Lookup::Unusable),
         }
     }
@@ -201,11 +208,9 @@ impl Ha {
             Ok(body) => Ok(body),
             Err(StoreError::Missing) => {
                 self.hot.invalidate(object);
-                let invalidated = timeout(SQL_BUDGET, self.db.invalidate(object.id)).await;
-                if matches!(invalidated, Ok(Ok(()))) {
-                    Err(ReadError::Missing)
-                } else {
-                    Err(ReadError::Unavailable)
+                match db::run("invalidate", self.db.invalidate(object.id)).await {
+                    Ok(()) => Err(ReadError::Missing),
+                    Err(_) => Err(ReadError::Unavailable),
                 }
             }
             Err(StoreError::Failed) => Err(ReadError::Unavailable),
@@ -276,12 +281,11 @@ impl Ha {
     }
 
     async fn publish(&self, object: &Object) {
-        let result = timeout(SQL_BUDGET, self.db.publish(object)).await;
-        match result {
-            Ok(Ok(true)) => {
+        match db::run("publish", self.db.publish(object)).await {
+            Ok(true) => {
                 debug!(object_id=%object.id,kind=object.key.kind.as_str(),bytes=object.len,"published cached object")
             }
-            Ok(Ok(false)) => self.discard(object).await,
+            Ok(false) => self.discard(object).await,
             _ => {
                 let referenced = timeout(SQL_BUDGET, self.db.referenced(object.id)).await;
                 warn!(object_id=%object.id,confirmed=matches!(referenced,Ok(Ok(true))),"uncertain publication, retained object");

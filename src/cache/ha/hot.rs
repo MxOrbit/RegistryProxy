@@ -6,10 +6,13 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use lru::LruCache;
-use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use uuid::Uuid;
 
-use super::{Ha, Object, SQL_BUDGET, db::Db};
+use super::{
+    Ha, Object,
+    db::{self, Db},
+};
 use crate::cache::CacheKey;
 
 const CAPACITY: usize = 8192;
@@ -105,7 +108,7 @@ async fn flush(db: &Db, batch: &[Touch]) -> Result<(), sqlx::Error> {
     .bind(times)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await
+    db::commit(tx).await
 }
 
 pub(super) async fn run(ha: Weak<Ha>, period: Duration) {
@@ -120,8 +123,7 @@ pub(super) async fn run(ha: Weak<Ha>, period: Duration) {
         }
         let snapshot = ha.hot.snapshot();
         for batch in snapshot.chunks(BATCH) {
-            if !matches!(timeout(SQL_BUDGET, flush(&ha.db, batch)).await, Ok(Ok(()))) {
-                tracing::warn!(count = batch.len(), "access time update failed");
+            if db::run("touch", flush(&ha.db, batch)).await.is_err() {
                 break;
             }
         }
@@ -189,14 +191,14 @@ mod tests {
             flush(&db, &[(old.id, future)]).await.unwrap();
             let mut tx = db.begin().await.unwrap();
             let initial:DateTime<Utc>=sqlx::query_scalar("SELECT last_accessed_at FROM registryproxy.objects WHERE object_id=$1 AND last_accessed_at<=clock_timestamp()").persistent(false).bind(old.id).fetch_one(&mut *tx).await.unwrap();
-            tx.commit().await.unwrap();
+            db::commit(tx).await.unwrap();
             flush(&db, &[(old.id, SystemTime::UNIX_EPOCH.into())])
                 .await
                 .unwrap();
             let mut tx = db.begin().await.unwrap();
             let final_time:DateTime<Utc>=sqlx::query_scalar("UPDATE registryproxy.objects SET delete_after=clock_timestamp() WHERE object_id=$1 RETURNING last_accessed_at").persistent(false).bind(old.id).fetch_one(&mut *tx).await.unwrap();
             assert_eq!(initial, final_time);
-            tx.commit().await.unwrap();
+            db::commit(tx).await.unwrap();
             let replacement = Object {
                 id: Uuid::new_v4(),
                 ..old.clone()
@@ -211,7 +213,7 @@ mod tests {
             .fetch_one(&mut *tx)
             .await
             .unwrap();
-            tx.commit().await.unwrap();
+            db::commit(tx).await.unwrap();
             flush(&db, &[(old.id, future)]).await.unwrap();
             let mut tx = db.begin().await.unwrap();
             let after: DateTime<Utc> = sqlx::query_scalar(
@@ -223,7 +225,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(before, after);
-            tx.commit().await.unwrap();
+            db::commit(tx).await.unwrap();
         }
     }
 }
