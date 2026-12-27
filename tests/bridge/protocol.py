@@ -2,6 +2,7 @@
 
 import json
 import socket
+import sys
 from time import monotonic
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -192,6 +193,9 @@ def diagnostics():
             ("absent.invalid.", "DNS resolution or connection failed"),
             (f"127.0.0.1:{unused.getsockname()[1]}", "connection refused"),
         ]:
+            # macOS drops SYNs to a bound, non-listening port. Release it to get ECONNREFUSED.
+            if sys.platform == "darwin" and reason == "connection refused":
+                unused.close()
             client = lab.start(CACHE_MODE="none", TEST_CA=str(f.ca), RUST_LOG="warn",
                                TEST_RESOLVE=json.dumps({"wrong.test":endpoint.address}),
                                BRIDGE_AUTH=json.dumps({"default":{"username":"peer","password":"hidden-sentinel"}}),
