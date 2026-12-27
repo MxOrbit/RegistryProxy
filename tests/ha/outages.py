@@ -9,6 +9,8 @@ import socket
 import time
 from urllib.parse import unquote, urlsplit
 
+import psycopg
+
 if __package__:
     from .http_matrix import MIB, OCTET, ReadProxy, active, eventually, object_headers, published, stream
     from .lab import Lab
@@ -204,6 +206,71 @@ def object_store(lab, writer, reader, gate, storage):
     blob.fetch(reader, "S3 404 refilled", 0, S3_WAIT)
 
 
+def circuits(lab, writer, reader, database, storage):
+    hot, cold = Blob(lab, 61), Blob(lab, 62)
+    hot.fill(writer)
+    cold.fill(writer)
+    hot.fetch(reader, "prime shared read", 0, SQL_WAIT + S3_WAIT)
+    database.cut()
+    try:
+        for _ in range(3):
+            cold.fetch(reader, "PG failure", 1, SQL_WAIT)
+    finally:
+        database.restore()
+    # Even with the network restored a new cold lookup must bypass the database.
+    cold.fetch(reader, "PG circuit open", 1, 1)
+    hot.fetch(reader, "PG circuit open, hot metadata", 0, S3_WAIT)
+    storage.unavailable = True
+    offset = len(storage.statuses)
+    try:
+        for _ in range(3):
+            hot.fetch(reader, "S3 failure", 1, S3_WAIT)
+        hot.fetch(reader, "S3 circuit open", 1, 1)
+        assert storage.statuses[offset:] == [503] * 3, storage.statuses[offset:]
+    finally:
+        storage.unavailable = False
+    hot.fetch(reader, "S3 still cooling", 1, 1)
+    time.sleep(10.1)
+    cold.fetch(reader, "PG and S3 probe", 0, SQL_WAIT + S3_WAIT)
+    hot.fetch(reader, "shared reads restored", 0, S3_WAIT)
+    hot.intact()
+    cold.intact()
+
+
+def write_circuits(lab):
+    endpoint = urlsplit(os.environ["S3_ENDPOINT"])
+    with Gate(endpoint.hostname, endpoint.port) as gate:
+        postgres = lab.start()
+        s3 = lab.start(S3_ENDPOINT=f"http://127.0.0.1:{gate.port}")
+        cached, pg_miss, s3_miss = (Blob(lab, seed) for seed in (63, 64, 65))
+        cached.fill(postgres)
+        with psycopg.connect(lab.direct_url) as lock:
+            lock.execute("LOCK TABLE registryproxy.download_leases IN SHARE MODE")
+            for _ in range(3):
+                pg_miss.fetch(postgres, "claim lock timeout", 1, SQL_WAIT)
+        assert "db_lock_timeout" in postgres.log.read_text()
+        assert "cache circuit opened" in postgres.log.read_text()
+        gate.cut()
+        try:
+            for _ in range(3):
+                s3_miss.fetch(s3, "upload disconnected", 1, SQL_WAIT)
+                eventually("failed upload released lease", lambda: not s3_miss.leases())
+        finally:
+            gate.restore()
+        assert "cache circuit opened" in s3.log.read_text()
+        for process, miss in [(postgres, pg_miss), (s3, s3_miss)]:
+            cached.fetch(process, "read during write outage", 0, S3_WAIT)
+            miss.fetch(process, "fill paused", 1, 1)
+            assert not miss.leases() and active(lab, "blob", miss.body) is None
+        time.sleep(10.1)
+        for process, miss in [(postgres, pg_miss), (s3, s3_miss)]:
+            miss.fill(process)
+            miss.fetch(process, "write probe published", 0, S3_WAIT)
+            assert "cache circuit recovered" in process.log.read_text()
+        s3.stop()
+        postgres.stop()
+
+
 def peer(lab, writer, reader, gate, advertised):
     blob = Blob(lab, 5, 2 * MIB)
     route = blob.route(pause_at=MIB)
@@ -263,9 +330,11 @@ def run():
                 postgres(lab, writer, reader, database, storage)
                 object_store(lab, writer, reader, objects, storage)
                 peer(lab, writer, reader, forwarding, advertised)
+                circuits(lab, writer, reader, database, storage)
                 eventually("lease cleanup", lambda: not lab.db(
                     "SELECT digest FROM registryproxy.download_leases"))
                 assert not storage.writes, storage.writes
+                write_circuits(lab)
                 print(f"PASS T44 Q3 writer={writer.pid} reader={reader.pid} "
                       f"reader_S3_reads={len(storage.calls)} reader_S3_writes={len(storage.writes)}",
                       flush=True)
