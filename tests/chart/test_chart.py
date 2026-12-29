@@ -215,6 +215,11 @@ class Chart(unittest.TestCase):
         self.assertEqual(env["AUTH_MODE"]["value"], "basic")
         self.assertEqual(json.loads(env["ROUTES"]["value"]), {"private": "registry.example.org"})
         self.assertEqual(json.loads(env["BRIDGE_CONFIG"]["value"]), BRIDGE)
+        for rate in (0, 262144):
+            group = {**BRIDGE["groups"][0], "minBlobBytesPerSecond": rate}
+            bridge = {"groups": [group]}
+            settings = self.check(f"blob-rate-{rate}", {"bridge": bridge})[4]
+            self.assertEqual(json.loads(settings["BRIDGE_CONFIG"]["value"]), bridge)
         for key in ("UPSTREAM_AUTH_FILE", "BRIDGE_AUTH_FILE"):
             path = Path(env[key]["value"])
             mount = one([m for m in app["volumeMounts"] if Path(m["mountPath"]) in path.parents])
@@ -372,6 +377,10 @@ class Chart(unittest.TestCase):
             "auth conflict": {"auth": {"mode": "basic"}, "extraEnv": [{"name": "AUTH_MODE", "value": "basic"}]},
             "bridge conflict": {"bridge": BRIDGE, "bridgeConfigSecretKeyRef": REF},
             "empty bridge": {"bridge": {"groups": []}},
+            "negative blob rate": {"bridge": {"groups": [
+                {**BRIDGE["groups"][0], "minBlobBytesPerSecond": -1}]}},
+            "overflowing blob rate": {"bridge": {"groups": [
+                {**BRIDGE["groups"][0], "minBlobBytesPerSecond": 4294967296}]}},
             "bridge url": {"bridge": {"groups": [{"endpoints": [{"address": "https://example.org"}]}]}},
             "digest": {"image": {"digest": "sha256:bad"}},
             "selector": {"podLabels": {"app.kubernetes.io/instance": "other"}},

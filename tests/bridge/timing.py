@@ -65,7 +65,7 @@ def clean(headers):
 
 
 class Scenario:
-    def __init__(self, lab, f, label, groups, bad_cert, settings):
+    def __init__(self, lab, f, label, groups, bad_cert, settings, blob_rate):
         self.f = f
         self.label = label
         self.upstream = urlsplit(lab.registry.url).netloc
@@ -91,6 +91,9 @@ class Scenario:
             {"endpoints": [{"address": addresses[name]} for name in group]}
             for group in groups
         ]
+        if blob_rate is not None:
+            for group in settings["groups"]:
+                group["minBlobBytesPerSecond"] = blob_rate
         # Serialize port selection and registration on the shared Lab exit stack.
         with START_LOCK:
             self.app = lab.start(CACHE_MODE="none", TEST_CA=str(f.ca),
@@ -154,9 +157,9 @@ class Scenario:
 
 
 @contextmanager
-def scenario(lab, label, groups=("AB",), *, bad_cert=False, **settings):
+def scenario(lab, label, groups=("AB",), *, bad_cert=False, blob_rate=None, **settings):
     with Fixture() as f:
-        case = Scenario(lab, f, label, groups, bad_cert, settings)
+        case = Scenario(lab, f, label, groups, bad_cert, settings, blob_rate)
         try:
             yield case
         except Exception as error:
@@ -405,6 +408,63 @@ def long_body(lab):
         s.events.append(f"bytes={len(DATA)} chunks_s={arrivals}")
 
 
+@contextmanager
+def slow_blob(s, name, prefix=""):
+    before = s.app.log.read_text().count("bridge blob slow")
+    gate = s.reply(name, path=BLOB, pause_at=CHUNK)
+    with s.f.stream(s.app.url, BLOB, timeout=45) as response:
+        try:
+            assert response.status == 200 and gate.paused.wait(3)
+            assert response.read(CHUNK) == DATA[:CHUNK]
+            s.expect(prefix + name, path=BLOB)
+            s.reply(name, path=BLOB)
+            deadline = monotonic() + 18
+            while s.app.log.read_text().count("bridge blob slow") == before:
+                assert monotonic() < deadline, "missing slow-read diagnostic"
+                sleep(0.05)
+            yield
+        finally:
+            gate.resume.set()
+        assert response.read() == DATA[CHUNK:]
+
+
+def slow_pair(lab):
+    with scenario(lab, "slow-pair", ("ABC", "D"), blob_rate=262144) as s:
+        with slow_blob(s, "A"):
+            s.get("A")  # Tag resolution retains the configured order.
+            s.get("A", ns=GHCR, path=BLOB)
+            with slow_blob(s, "B"):
+                s.get("A", path=BLOB)
+        s.get("A", path=BLOB)
+
+
+def slow_backup_failure(lab):
+    with scenario(lab, "slow-backup-failure", ("ABC",), blob_rate=262144) as s:
+        with slow_blob(s, "A"):
+            s.reply("B", 429, retry=60, path=BLOB)
+            s.get("BA", path=BLOB)
+            s.get("A", path=BLOB)
+
+
+def slow_backup_cools_before_dispatch(lab):
+    with scenario(lab, "slow-backup-cools", ("D", "ABC"), blob_rate=262144) as s:
+        s.reply("D", 404, path=BLOB)
+        with slow_blob(s, "A", prefix="D"), ThreadPoolExecutor(1) as pool:
+            gate = s.reply("D", 404, path=BLOB, pause_at="headers")
+            pending = pool.submit(s.f.request, s.app.url, BLOB)
+            try:
+                assert gate.paused.wait(3)
+                s.expect("D", path=BLOB)
+                s.reply("D", 404, path=BLOB)
+                s.reply("B", 503, path=BLOB)
+                s.get("DBA", path=BLOB)
+            finally:
+                gate.resume.set()
+            status, _, body = pending.result(4)
+            assert status == 200 and body == DATA
+            s.expect("A", path=BLOB)
+
+
 def interrupted_body(lab, fault):
     with scenario(lab, fault) as s:
         limit = CHUNK if fault == "truncated" else None
@@ -443,7 +503,8 @@ def run(suite):
     cases = [(long_body,)]
     if suite in ("all", "body"):
         cases.extend([(interrupted_body, "idle"), (interrupted_body, "truncated"),
-                      (interrupted_body, "cancel-body")])
+                      (interrupted_body, "cancel-body"), (slow_pair,), (slow_backup_failure,),
+                      (slow_backup_cools_before_dispatch,)])
     if suite in ("all", "scheduler"):
         cases.extend([(default_cooldown,), (budget,), (header_timeout,), (endpoint_faults,),
                       (route_faults,), (tls_timeout,), (budget, True), (cancel_headers,),

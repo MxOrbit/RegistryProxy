@@ -28,7 +28,7 @@ use super::{
     upstream_url,
 };
 use crate::config::{BridgeConfig, BridgeEndpoint};
-use health::{Eligibility, Health, Route, retry_after};
+use health::{BlobChoice, Eligibility, Health, Route, retry_after};
 
 const CONNECT: Duration = Duration::from_secs(5);
 const HEADERS: Duration = Duration::from_secs(15);
@@ -48,6 +48,13 @@ struct Candidate<'a> {
     peer: &'a BridgeEndpoint,
     route: Route,
     eligibility: Eligibility,
+    blob: BlobRead,
+}
+
+#[derive(Clone, Copy)]
+struct BlobRead {
+    min_rate: u32,
+    choice: Option<BlobChoice>,
 }
 
 type Content = (StatusCode, HeaderMap, reqwest::Response);
@@ -92,6 +99,10 @@ impl Bridge {
                         declared,
                     },
                     eligibility: Eligibility::Ready,
+                    blob: BlobRead {
+                        min_rate: settings.min_blob_bytes_per_second,
+                        choice: None,
+                    },
                 });
             }
         }
@@ -101,6 +112,31 @@ impl Bridge {
             candidate.eligibility = health.eligibility(&candidate.route, now);
         }
         candidates
+    }
+
+    fn order_blob_pair(&self, peers: &mut [Candidate<'_>]) {
+        // Slow reads can only swap the first two configured peers. Recheck both
+        // when entering the group, since earlier groups may have taken seconds.
+        let [primary, backup, ..] = peers else { return };
+        if primary.blob.min_rate == 0
+            || primary.peer.address == backup.peer.address
+            || primary.eligibility != Eligibility::Ready
+            || backup.eligibility != Eligibility::Ready
+        {
+            return;
+        }
+        let health = self.health.lock().unwrap();
+        let now = Instant::now();
+        if health.eligibility(&primary.route, now) != Eligibility::Ready
+            || health.eligibility(&backup.route, now) != Eligibility::Ready
+        {
+            return;
+        }
+        let choice = health.blob_choice(primary.group, &primary.route.registry, now);
+        if choice.is_some_and(|choice| choice.backup) {
+            std::mem::swap(primary, backup);
+        }
+        primary.blob.choice = choice;
     }
 
     fn all_limited(&self, candidates: &[Candidate<'_>]) -> Option<UpstreamError> {
@@ -126,7 +162,8 @@ impl Bridge {
         path: &str,
         query: Option<&str>,
     ) -> Result<Content, UpstreamError> {
-        let candidates = self.candidates(proxy);
+        let blob = proxy.method == Method::GET && blob_digest(path).is_some();
+        let mut candidates = self.candidates(proxy);
         let ready = candidates
             .iter()
             .any(|c| c.eligibility == Eligibility::Ready);
@@ -150,7 +187,13 @@ impl Bridge {
             .append_pair("ns", &proxy.upstream)
             .finish();
 
-        for candidate in &candidates {
+        let groups = candidates.chunk_by_mut(|a, b| a.group == b.group);
+        for candidate in groups.flat_map(|peers| {
+            if blob {
+                self.order_blob_pair(peers);
+            }
+            peers.iter()
+        }) {
             let group = candidate.group;
             let endpoint = candidate.peer.address.as_str();
             let route = &candidate.route;
@@ -213,8 +256,7 @@ impl Bridge {
                     if status.is_success() || status == StatusCode::NOT_MODIFIED {
                         self.health.lock().unwrap().success(route, version);
                     }
-                    let blob = proxy.method == Method::GET && blob_digest(path).is_some();
-                    return Ok(self.selected(response, route, blob));
+                    return Ok(self.selected(response, route, blob.then_some(candidate.blob)));
                 }
                 Action::Endpoint => {
                     reason = "peer unavailable or invalid response";
@@ -237,13 +279,13 @@ impl Bridge {
                         health.cool(route, false);
                     }
                     // Retain at most one unopened origin response for exhaustion.
-                    last = Some((response, route));
+                    last = Some((response, route.clone()));
                 }
                 Action::Unsupported | Action::Denied => {
                     if action == Action::Unsupported {
                         self.health.lock().unwrap().cool(route, false);
                     } else {
-                        last = Some((response, route));
+                        last = Some((response, route.clone()));
                     }
                     debug!(group, endpoint, "bridge skip group");
                     skip = Some(group);
@@ -258,7 +300,7 @@ impl Bridge {
             return Err(UpstreamError::Bridge(StatusCode::GATEWAY_TIMEOUT, None));
         }
         if let Some((response, route)) = last {
-            return Ok(self.selected(response, route, false));
+            return Ok(self.selected(response, &route, None));
         }
         let status = if unsupported_only && !tried.is_empty() {
             StatusCode::FORBIDDEN
@@ -292,7 +334,12 @@ impl Bridge {
             .await
     }
 
-    fn selected(&self, response: reqwest::Response, route: &Route, blob: bool) -> Content {
+    fn selected(
+        &self,
+        response: reqwest::Response,
+        route: &Route,
+        blob: Option<BlobRead>,
+    ) -> Content {
         let status = response.status();
         let mut headers = filtered_headers(response.headers());
         for name in [HOP, RESULT, "location", "authorization", "set-cookie"] {
@@ -320,10 +367,19 @@ impl Bridge {
                 health.lock().unwrap().cool(&transport, false);
             }
         });
-        let body = if blob && matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
+        let body = if let Some(blob) = blob
+            && matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT)
+        {
             let route = route.clone();
-            let rate = transfer::DIAGNOSTIC_RATE;
+            let rate = match blob.min_rate {
+                0 => transfer::DIAGNOSTIC_RATE,
+                configured => configured,
+            };
+            let health = self.health.clone();
             reqwest::Body::wrap_stream(transfer::observe(stream, rate, move |bytes| {
+                if let Some(choice) = blob.choice {
+                    health.lock().unwrap().slow_blob(&route.registry, choice);
+                }
                 info!(
                     endpoint = route.endpoint,
                     registry = route.registry,

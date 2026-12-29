@@ -40,6 +40,7 @@ impl fmt::Debug for BridgeConfig {
 pub(crate) struct BridgeGroup {
     registries: Registries,
     pub(crate) endpoints: Vec<BridgeEndpoint>,
+    pub(crate) min_blob_bytes_per_second: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -76,12 +77,14 @@ struct RawConfig {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RawGroup {
     #[serde(default)]
     endpoints: Vec<Object<RawEndpoint>>,
     #[serde(default, deserialize_with = "present")]
     registries: Option<Vec<String>>,
+    #[serde(default)]
+    min_blob_bytes_per_second: u32,
 }
 
 #[derive(Deserialize)]
@@ -216,6 +219,7 @@ impl BridgeGroup {
         Ok(Self {
             registries,
             endpoints,
+            min_blob_bytes_per_second: group.min_blob_bytes_per_second,
         })
     }
 
@@ -282,6 +286,7 @@ fn parse_config(name: &str, raw: &str) -> Result<RawConfig, String> {
                         "groups"
                             | "endpoints"
                             | "registries"
+                            | "minBlobBytesPerSecond"
                             | "authRef"
                             | "address"
                             | "retryBudget"
@@ -346,7 +351,7 @@ mod tests {
     fn loads_config_and_credentials_independently_from_env_or_file() {
         let raw = r#"{
             "retryBudget":"5s","cooldown":"2m",
-            "groups":[{"endpoints":[
+            "groups":[{"minBlobBytesPerSecond":262144,"endpoints":[
                 {"address":"Docker.IO:443"},
                 {"address":"[2001:0DB8::1]:8443","authRef":"other"}
             ]}]
@@ -371,6 +376,7 @@ mod tests {
                 let bridge = loaded.bridge.as_ref().unwrap();
                 assert_eq!(bridge.retry_budget, Duration::from_secs(5));
                 assert_eq!(bridge.cooldown, Duration::from_secs(120));
+                assert_eq!(bridge.groups[0].min_blob_bytes_per_second, 262144);
                 let endpoints = &bridge.groups[0].endpoints;
                 assert_eq!(endpoints[0].address, "docker.io");
                 assert_eq!(endpoints[1].address, "[2001:db8::1]:8443");
@@ -425,12 +431,31 @@ mod tests {
             let bridge = config(&vars).unwrap().bridge.unwrap();
             assert_eq!(bridge.retry_budget, Duration::from_secs(30));
             assert_eq!(bridge.cooldown, Duration::from_secs(30));
+            assert_eq!(bridge.groups[0].min_blob_bytes_per_second, 0);
             assert!(bridge.groups[0].endpoints[0].authorization.is_none());
         }
         assert!(config(&[("BRIDGE_AUTH", AUTH)]).unwrap().bridge.is_none());
         let explicit = r#"{"groups":[{"endpoints":[{"address":"a","authRef":"default"}]}]}"#;
         let error = config(&[("BRIDGE_CONFIG", explicit)]).unwrap_err();
         assert!(error.contains("groups[0].endpoints[0].authRef"));
+    }
+
+    #[test]
+    fn rejects_invalid_blob_rates_without_echoing_values() {
+        for value in [
+            json!(null),
+            json!(-1),
+            json!(1.5),
+            json!(true),
+            json!(4294967296u64),
+            json!("sentinel"),
+        ] {
+            let mut raw: serde_json::Value = serde_json::from_str(LOCAL).unwrap();
+            raw["groups"][0]["minBlobBytesPerSecond"] = value;
+            let error = config(&[("BRIDGE_CONFIG", &raw.to_string())]).unwrap_err();
+            assert!(error.contains("groups[0].minBlobBytesPerSecond"), "{error}");
+            assert!(!error.contains("sentinel"));
+        }
     }
 
     #[test]
