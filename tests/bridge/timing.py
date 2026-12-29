@@ -96,7 +96,7 @@ class Scenario:
                 group["minBlobBytesPerSecond"] = blob_rate
         # Serialize port selection and registration on the shared Lab exit stack.
         with START_LOCK:
-            self.app = lab.start(CACHE_MODE="none", TEST_CA=str(f.ca),
+            self.app = lab.start(CACHE_MODE="none", TEST_CA=str(f.ca), RUST_LOG="info",
                                  BRIDGE_CONFIG=json.dumps(settings),
                                  TEST_RESOLVE=json.dumps(resolve), AUTH_URL=self.trap.url)
         self.start = monotonic()

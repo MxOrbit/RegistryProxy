@@ -57,9 +57,11 @@ def _cycle(lab, barrier=None):
 
 def _reschedule():
     with Lab() as lab:
-        process = lab.start(CACHE_GC_INTERVAL="30m", HA_TEST_LEASE_SECS="3")
-        _until(lambda: "cache maintenance finished" in process.log.read_text(),
-               "first collection did not finish")
+        lab.start(CACHE_GC_INTERVAL="30m", HA_TEST_LEASE_SECS="3")
+        _until(lambda: lab.db("""
+            SELECT 1 FROM registryproxy.maintenance_leases
+            WHERE name = 'gc' AND owner_id IS NULL AND next_run_at > clock_timestamp()
+        """), "first collection did not schedule the next run")
         # Simulate a restored schedule while the only collector is idle.
         _cycle(lab)
         print("PASS T52 advanced idle schedule", flush=True)
