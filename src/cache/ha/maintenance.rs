@@ -78,8 +78,8 @@ impl Maintenance {
              )
              SELECT true, remaining FROM acquired
              UNION ALL
-             SELECT false, least(extract(epoch FROM next_run_at - clock_timestamp()) * 1000000,
-                                 9223372036854775807)::bigint
+             SELECT false, (least(extract(epoch FROM next_run_at - clock_timestamp()),
+                                  $2::double precision) * 1000000)::bigint
              FROM registryproxy.maintenance_leases
              WHERE name = 'gc' AND owner_id IS NULL AND next_run_at > clock_timestamp()
                AND NOT EXISTS (SELECT 1 FROM acquired)",

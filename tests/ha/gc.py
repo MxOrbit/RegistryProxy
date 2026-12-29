@@ -55,6 +55,16 @@ def _cycle(lab, barrier=None):
     _hold(lab)
 
 
+def _reschedule():
+    with Lab() as lab:
+        process = lab.start(CACHE_GC_INTERVAL="30m", HA_TEST_LEASE_SECS="3")
+        _until(lambda: "cache maintenance finished" in process.log.read_text(),
+               "first collection did not finish")
+        # Simulate a restored schedule while the only collector is idle.
+        _cycle(lab)
+        print("PASS T52 advanced idle schedule", flush=True)
+
+
 def _age(lab, identifier, seconds):
     updated = lab.db("""
         UPDATE registryproxy.objects
@@ -269,6 +279,7 @@ def _budget():
 
 
 if __name__ == "__main__":
+    _reschedule()
     _policy("TTL", ttl=True, threshold=False)
     _policy("watermarks", ttl=False, threshold=True)
     _policy("TTL + watermarks", ttl=True, threshold=True)

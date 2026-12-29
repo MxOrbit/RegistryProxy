@@ -42,7 +42,7 @@ pub(super) async fn run(ha: Weak<Ha>, config: CacheConfig) {
         if active.tasks.is_closed() {
             return;
         }
-        let poll = config.gc_interval.min(active.policy.lease / 3);
+        let lease = active.policy.lease;
         let started = Instant::now();
         let next = cycle(&active, &config, settings.reconcile_interval)
             .await
@@ -60,15 +60,19 @@ pub(super) async fn run(ha: Weak<Ha>, config: CacheConfig) {
         }
         drop(running);
         drop(active);
-        sleep(wait_time(poll, config.gc_interval, next)).await;
+        sleep(wait_time(lease, config.gc_interval, next)).await;
     }
 }
 
-fn wait_time(poll: Duration, interval: Duration, next: Option<Instant>) -> Duration {
-    // Bound externally parked schedules by our own interval. A nearby deadline
-    // can be sooner than a full retry poll, especially on a lone replica.
+fn wait_time(lease: Duration, interval: Duration, next: Option<Instant>) -> Duration {
+    // Recheck idle schedules at least once per lease. A database failover can
+    // move the next run earlier while every replica is asleep.
+    let poll = interval.min(lease / 3);
     match next {
-        Some(at) if interval > poll => at.saturating_duration_since(Instant::now()).min(interval),
+        Some(at) if interval > poll => at
+            .saturating_duration_since(Instant::now())
+            .min(lease)
+            .min(interval),
         _ => poll,
     }
 }
@@ -211,20 +215,20 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn only_idle_long_intervals_follow_the_database_schedule() {
-        let poll = Duration::from_secs(20);
+        let lease = Duration::from_secs(60);
         let interval = Duration::from_secs(1800);
         let now = Instant::now();
-        assert_eq!(wait_time(poll, interval, None), poll);
-        assert_eq!(wait_time(poll, interval, Some(now)), Duration::ZERO);
+        assert_eq!(wait_time(lease, interval, None), lease / 3);
+        assert_eq!(wait_time(lease, interval, Some(now)), Duration::ZERO);
         let far = Some(now + Duration::from_secs(86400));
-        assert_eq!(wait_time(poll, interval, far), interval);
+        assert_eq!(wait_time(lease, interval, far), lease);
         assert_eq!(
-            wait_time(Duration::from_secs(1), Duration::from_secs(1), far),
+            wait_time(lease, Duration::from_secs(1), far),
             Duration::from_secs(1)
         );
-        for seconds in [7, 1799] {
+        for seconds in [7, 59] {
             let remaining = Duration::from_secs(seconds);
-            let wait = wait_time(poll, interval, Some(now + remaining));
+            let wait = wait_time(lease, interval, Some(now + remaining));
             assert_eq!(wait, remaining);
         }
     }
