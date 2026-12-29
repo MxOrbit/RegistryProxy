@@ -1,4 +1,5 @@
 mod health;
+mod transfer;
 
 use std::{
     collections::HashSet,
@@ -9,7 +10,7 @@ use std::{
 use axum::{
     Json,
     http::{
-        HeaderMap, HeaderValue, StatusCode,
+        HeaderMap, HeaderValue, Method, StatusCode,
         header::{AUTHORIZATION, LOCATION, RETRY_AFTER},
     },
     response::{IntoResponse, Response},
@@ -18,10 +19,10 @@ use futures_util::StreamExt;
 use reqwest::{Client, ClientBuilder, ResponseBuilderExt};
 use serde_json::json;
 use tokio::time::{Instant, timeout_at};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::{
-    Proxy, UpstreamError,
+    Proxy, UpstreamError, blob_digest,
     protocol::{HOP, RESULT, Source},
     response::filtered_headers,
     upstream_url,
@@ -212,7 +213,8 @@ impl Bridge {
                     if status.is_success() || status == StatusCode::NOT_MODIFIED {
                         self.health.lock().unwrap().success(route, version);
                     }
-                    return Ok(self.selected(response, route));
+                    let blob = proxy.method == Method::GET && blob_digest(path).is_some();
+                    return Ok(self.selected(response, route, blob));
                 }
                 Action::Endpoint => {
                     reason = "peer unavailable or invalid response";
@@ -256,7 +258,7 @@ impl Bridge {
             return Err(UpstreamError::Bridge(StatusCode::GATEWAY_TIMEOUT, None));
         }
         if let Some((response, route)) = last {
-            return Ok(self.selected(response, route));
+            return Ok(self.selected(response, route, false));
         }
         let status = if unsupported_only && !tried.is_empty() {
             StatusCode::FORBIDDEN
@@ -290,7 +292,7 @@ impl Bridge {
             .await
     }
 
-    fn selected(&self, response: reqwest::Response, route: &Route) -> Content {
+    fn selected(&self, response: reqwest::Response, route: &Route, blob: bool) -> Content {
         let status = response.status();
         let mut headers = filtered_headers(response.headers());
         for name in [HOP, RESULT, "location", "authorization", "set-cookie"] {
@@ -300,14 +302,14 @@ impl Bridge {
             .status(status)
             .url(response.url().clone());
         let health = self.health.clone();
-        let route = route.clone();
+        let transport = route.clone();
         // Observe the transport itself, including reads by admitted cache fills.
         // Dropping a downstream body never runs this error handler.
         let stream = response.bytes_stream().inspect(move |item| {
             if let Err(error) = item {
                 warn!(
-                    endpoint = route.endpoint,
-                    registry = route.registry,
+                    endpoint = transport.endpoint,
+                    registry = transport.registry,
                     reason = if error.is_timeout() {
                         "read timeout"
                     } else {
@@ -315,10 +317,26 @@ impl Bridge {
                     },
                     "bridge body interrupted"
                 );
-                health.lock().unwrap().cool(&route, false);
+                health.lock().unwrap().cool(&transport, false);
             }
         });
-        let upstream = builder.body(reqwest::Body::wrap_stream(stream)).unwrap();
+        let body = if blob && matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
+            let route = route.clone();
+            let rate = transfer::DIAGNOSTIC_RATE;
+            reqwest::Body::wrap_stream(transfer::observe(stream, rate, move |bytes| {
+                info!(
+                    endpoint = route.endpoint,
+                    registry = route.registry,
+                    bytes,
+                    read_wait_s = transfer::WINDOW.as_secs(),
+                    min_bytes_per_second = rate,
+                    "bridge blob slow"
+                );
+            }))
+        } else {
+            reqwest::Body::wrap_stream(stream)
+        };
+        let upstream = builder.body(body).unwrap();
         (status, headers, upstream.into())
     }
 }

@@ -398,6 +398,10 @@ def long_body(lab):
             assert response.read() == b""
         s.expect("A", path=BLOB)
         assert arrivals[0] < 3 and arrivals[-1] > 30
+        assert s.app.log.read_text().count("bridge blob slow") == 1
+        s.endpoints["A"].RequestHandlerClass = PeerHandler
+        s.reply("B", path=BLOB)
+        s.get("A", path=BLOB)
         s.events.append(f"bytes={len(DATA)} chunks_s={arrivals}")
 
 
