@@ -6,7 +6,7 @@ use tracing::warn;
 
 use super::{
     Ha, db,
-    maintenance::{BATCH_SIZE, Maintenance},
+    maintenance::{Acquisition, BATCH_SIZE, Maintenance},
     scan,
     store::{Store, StoreError},
 };
@@ -44,20 +44,32 @@ pub(super) async fn run(ha: Weak<Ha>, config: CacheConfig) {
         }
         let poll = config.gc_interval.min(active.policy.lease / 3);
         let started = Instant::now();
-        if let Err(reason) = cycle(&active, &config, settings.reconcile_interval).await {
-            warn!(
-                operation = "maintenance",
-                reason,
-                elapsed_ms = started.elapsed().as_millis(),
-                "shared cache maintenance interrupted"
-            );
-        }
+        let next = cycle(&active, &config, settings.reconcile_interval)
+            .await
+            .unwrap_or_else(|reason| {
+                warn!(
+                    operation = "maintenance",
+                    reason,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "shared cache maintenance interrupted"
+                );
+                None
+            });
         if active.tasks.is_closed() {
             return;
         }
         drop(running);
         drop(active);
-        sleep(poll).await;
+        sleep(wait_time(poll, config.gc_interval, next)).await;
+    }
+}
+
+fn wait_time(poll: Duration, interval: Duration, next: Option<Instant>) -> Duration {
+    // Bound externally parked schedules by our own interval. A nearby deadline
+    // can be sooner than a full retry poll, especially on a lone replica.
+    match next {
+        Some(at) if interval > poll => at.saturating_duration_since(Instant::now()).min(interval),
+        _ => poll,
     }
 }
 
@@ -65,13 +77,14 @@ async fn cycle(
     ha: &Ha,
     config: &CacheConfig,
     reconcile_interval: Duration,
-) -> Result<(), &'static str> {
+) -> Result<Option<Instant>, &'static str> {
     if ha.db.reads.blocked() || ha.db.writes.blocked() {
-        return Ok(());
+        return Ok(None);
     }
     let acquired = db::timed(Maintenance::acquire(&ha.db, ha.policy.lease)).await?;
-    let Some(lease) = acquired else {
-        return Ok(());
+    let lease = match acquired {
+        Acquisition::Acquired(lease) => lease,
+        Acquisition::Unavailable(next) => return Ok(next),
     };
     let round = lease.owner;
     let start = Instant::now();
@@ -190,4 +203,29 @@ async fn delete_due(ha: &Ha, lease: &Maintenance) -> Result<(), Error> {
         after = batch.pop();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_idle_long_intervals_follow_the_database_schedule() {
+        let poll = Duration::from_secs(20);
+        let interval = Duration::from_secs(1800);
+        let now = Instant::now();
+        assert_eq!(wait_time(poll, interval, None), poll);
+        assert_eq!(wait_time(poll, interval, Some(now)), Duration::ZERO);
+        let far = Some(now + Duration::from_secs(86400));
+        assert_eq!(wait_time(poll, interval, far), interval);
+        assert_eq!(
+            wait_time(Duration::from_secs(1), Duration::from_secs(1), far),
+            Duration::from_secs(1)
+        );
+        for seconds in [7, 1799] {
+            let remaining = Duration::from_secs(seconds);
+            let wait = wait_time(poll, interval, Some(now + remaining));
+            assert_eq!(wait, remaining);
+        }
+    }
 }

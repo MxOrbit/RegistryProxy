@@ -11,6 +11,11 @@ use crate::cache::{CacheKey, Kind};
 pub(super) const BATCH_SIZE: usize = 256;
 const SQL_RESERVE: Duration = Duration::from_millis(100);
 
+pub(super) enum Acquisition {
+    Acquired(Maintenance),
+    Unavailable(Option<Instant>),
+}
+
 pub(super) struct Maintenance {
     db: Db,
     pub(super) owner: Uuid,
@@ -57,30 +62,46 @@ fn ensure_live(until: Instant) -> Result<(), Error> {
 }
 
 impl Maintenance {
-    pub(super) async fn acquire(db: &Db, duration: Duration) -> Result<Option<Self>, Error> {
+    pub(super) async fn acquire(db: &Db, duration: Duration) -> Result<Acquisition, Error> {
         let owner = Uuid::new_v4();
         let start = Instant::now();
         let mut tx = db.begin().await?;
-        let remaining = sqlx::query_scalar::<_, i64>(
-            "UPDATE registryproxy.maintenance_leases
-             SET owner_id = $1, lease_until = clock_timestamp() + $2 * interval '1 second'
-             WHERE name = 'gc' AND next_run_at <= clock_timestamp()
-               AND (owner_id IS NULL OR lease_until <= clock_timestamp())
-             RETURNING floor(extract(epoch FROM lease_until - clock_timestamp()) * 1000000)::bigint",
+        // The fallback sees the statement snapshot. A concurrent winner can leave
+        // an already-due row visible here, which must use the normal retry poll.
+        let row = sqlx::query_as::<_, (bool, i64)>(
+            "WITH acquired AS (
+                 UPDATE registryproxy.maintenance_leases
+                 SET owner_id = $1, lease_until = clock_timestamp() + $2 * interval '1 second'
+                 WHERE name = 'gc' AND next_run_at <= clock_timestamp()
+                   AND (owner_id IS NULL OR lease_until <= clock_timestamp())
+                 RETURNING floor(extract(epoch FROM lease_until - clock_timestamp()) * 1000000)::bigint AS remaining
+             )
+             SELECT true, remaining FROM acquired
+             UNION ALL
+             SELECT false, least(extract(epoch FROM next_run_at - clock_timestamp()) * 1000000,
+                                 9223372036854775807)::bigint
+             FROM registryproxy.maintenance_leases
+             WHERE name = 'gc' AND owner_id IS NULL AND next_run_at > clock_timestamp()
+               AND NOT EXISTS (SELECT 1 FROM acquired)",
         )
         .persistent(false)
         .bind(owner)
         .bind(duration.as_secs_f64())
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(remaining) = remaining else {
+        let Some((true, remaining)) = row else {
+            // Start the wait after the reply to avoid polling just before the DB
+            // deadline. Time spent committing counts towards the delay.
+            let next = row.and_then(|(_, us)| {
+                Instant::now().checked_add(Duration::from_micros(us.max(0) as u64))
+            });
             super::db::commit(tx).await?;
-            return Ok(None);
+            return Ok(Acquisition::Unavailable(next));
         };
         let deadline = deadline(start, remaining)?;
         super::db::commit(tx).await?;
         ensure_live(deadline)?;
-        Ok(Some(Self {
+        Ok(Acquisition::Acquired(Self {
             db: db.clone(),
             owner,
             deadline: Mutex::new(deadline),
@@ -354,7 +375,7 @@ impl Maintenance {
         self.commit(tx).await
     }
 
-    pub(super) async fn finish(self, interval: Duration) -> Result<(), Error> {
+    pub(super) async fn finish(self, interval: Duration) -> Result<Option<Instant>, Error> {
         let mut tx = self.begin().await?;
         sqlx::query(
             "UPDATE registryproxy.maintenance_leases
@@ -369,7 +390,9 @@ impl Maintenance {
         .fetch_one(&mut *tx)
         .await?;
         ensure_live(self.deadline())?;
-        tx.commit().await
+        let next = Instant::now().checked_add(interval);
+        tx.commit().await?;
+        Ok(next)
     }
 }
 
@@ -406,7 +429,10 @@ mod tests {
     }
 
     async fn acquire(db: &Db) -> Maintenance {
-        Maintenance::acquire(db, LEASE).await.unwrap().unwrap()
+        let Acquisition::Acquired(lease) = Maintenance::acquire(db, LEASE).await.unwrap() else {
+            panic!("expected maintenance owner");
+        };
+        lease
     }
 
     fn manifest() -> Object {
@@ -427,7 +453,8 @@ mod tests {
                 Maintenance::acquire(&db, LEASE)
             );
             let old = match (first.unwrap(), second.unwrap()) {
-                (Some(lease), None) | (None, Some(lease)) => lease,
+                (Acquisition::Acquired(lease), Acquisition::Unavailable(None))
+                | (Acquisition::Unavailable(None), Acquisition::Acquired(lease)) => lease,
                 _ => panic!("expected one maintenance owner"),
             };
             let before = old.deadline();
@@ -484,8 +511,15 @@ mod tests {
             assert_eq!(resumed.scan_cursor().await.unwrap(), Some(upload));
             resumed.finish_scan(LEASE).await.unwrap();
             assert_eq!(resumed.scan_cursor().await.unwrap(), None);
-            resumed.finish(LEASE).await.unwrap();
-            assert!(Maintenance::acquire(&db, LEASE).await.unwrap().is_none());
+            let before = Instant::now();
+            let scheduled = resumed.finish(LEASE).await.unwrap().unwrap();
+            assert!(scheduled > before + LEASE / 2 && scheduled <= Instant::now() + LEASE);
+            let Acquisition::Unavailable(Some(idle)) =
+                Maintenance::acquire(&db, LEASE).await.unwrap()
+            else {
+                panic!("expected an idle schedule");
+            };
+            assert!(idle > before + LEASE / 2 && idle <= Instant::now() + LEASE);
         }
     }
 
