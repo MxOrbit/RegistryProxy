@@ -58,7 +58,7 @@ impl Target {
     }
 }
 
-fn identity(headers: &HeaderMap) -> bool {
+pub(super) fn identity(headers: &HeaderMap) -> bool {
     headers
         .get_all(CONTENT_ENCODING)
         .iter()
@@ -337,7 +337,7 @@ impl Proxy<'_> {
     }
 }
 
-fn declared_length(headers: &HeaderMap) -> Option<u64> {
+pub(super) fn declared_length(headers: &HeaderMap) -> Option<u64> {
     headers.get(CONTENT_LENGTH)?.to_str().ok()?.parse().ok()
 }
 

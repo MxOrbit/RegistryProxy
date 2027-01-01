@@ -1,8 +1,12 @@
+#[path = "cache/bridge.rs"]
+mod bridge;
 mod common;
 #[path = "cache/manifest.rs"]
 mod manifest;
 #[path = "cache/requests.rs"]
 mod requests;
+#[path = "upstream_auth/tls.rs"]
+mod tls;
 
 use std::{
     fmt::Write as _,

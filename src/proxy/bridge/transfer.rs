@@ -7,55 +7,89 @@ use tokio::time::{Instant, sleep};
 pub(super) const WINDOW: Duration = Duration::from_secs(15);
 pub(super) const DIAGNOSTIC_RATE: u32 = 256 * 1024;
 
-/// Count only time spent asking the upstream for data. A slow client or a busy
-/// cache writer can leave the stream unpolled for an arbitrary amount of time.
+pub(super) enum Event<E> {
+    Data(Result<Bytes, E>),
+    Slow { bytes: u64, consecutive: bool },
+}
+
 pub(super) fn observe<S, E>(
-    mut body: S,
+    body: S,
     bytes_per_second: u32,
     report: impl FnOnce(u64),
 ) -> impl Stream<Item = Result<Bytes, E>>
 where
     S: Stream<Item = Result<Bytes, E>> + Unpin,
 {
-    let quota = u64::from(bytes_per_second) * WINDOW.as_secs();
     let mut report = Some(report);
-    let mut remaining = WINDOW;
-    let mut bytes = 0;
-    let mut timer = None;
-    stream::poll_fn(move |cx| {
-        let item = body.poll_next_unpin(cx);
-        if report.is_none() {
-            return item;
-        }
-        // Immediately available chunks need neither a clock read nor a timer.
-        if item.is_pending() && timer.is_none() {
-            timer = Some(Box::pin(sleep(remaining)));
-        }
-        if let Some(deadline) = timer.as_mut() {
-            // A late wakeup can deliver the deadline and the next chunk together.
-            // Account for the wait before giving that chunk credit.
-            if deadline.as_mut().poll(cx).is_ready() {
-                timer = None;
+    samples(body, bytes_per_second, false).filter_map(move |event| {
+        std::future::ready(match event {
+            Event::Data(item) => Some(item),
+            Event::Slow { bytes, .. } => {
                 if let Some(report) = report.take() {
                     report(bytes);
                 }
-                return item;
+                None
             }
-            if item.is_ready() {
-                remaining = deadline
-                    .deadline()
-                    .saturating_duration_since(Instant::now());
-                timer = None;
+        })
+    })
+}
+
+/// Only pending upstream reads count. Emit the deadline before polling for
+/// a late chunk so a resume attempt starts at the exact delivered offset.
+pub(super) fn samples<S, E>(
+    mut body: S,
+    bytes_per_second: u32,
+    continuous: bool,
+) -> impl Stream<Item = Event<E>>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+{
+    let quota = u64::from(bytes_per_second) * WINDOW.as_secs();
+    let mut measuring = true;
+    let mut consecutive = false;
+    let mut remaining = WINDOW;
+    let mut bytes = 0;
+    let mut timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+    stream::poll_fn(move |cx| {
+        if !measuring {
+            return body.poll_next_unpin(cx).map(|item| item.map(Event::Data));
+        }
+        if let Some(deadline) = timer.as_mut()
+            && deadline.as_mut().poll(cx).is_ready()
+        {
+            let event = Event::Slow { bytes, consecutive };
+            measuring = continuous;
+            consecutive = true;
+            timer = None;
+            remaining = WINDOW;
+            bytes = 0;
+            return Poll::Ready(Some(event));
+        }
+        let item = body.poll_next_unpin(cx);
+        if item.is_pending() {
+            if timer.is_none() {
+                let mut deadline = Box::pin(sleep(remaining));
+                if deadline.as_mut().poll(cx).is_ready() {
+                    cx.waker().wake_by_ref();
+                }
+                timer = Some(deadline);
             }
+            return Poll::Pending;
+        }
+        if let Some(deadline) = timer.take() {
+            remaining = deadline
+                .deadline()
+                .saturating_duration_since(Instant::now());
         }
         if let Poll::Ready(Some(Ok(chunk))) = &item {
             bytes += chunk.len() as u64;
             if bytes >= quota {
                 bytes = 0;
                 remaining = WINDOW;
+                consecutive = false;
             }
         }
-        item
+        item.map(|item| item.map(Event::Data))
     })
 }
 
@@ -64,6 +98,37 @@ mod tests {
     use super::*;
     use futures_util::pin_mut;
     use tokio::{sync::mpsc, time::advance};
+
+    #[tokio::test(start_paused = true)]
+    async fn sustained_slowness_resets_after_a_fast_window() {
+        let (send, mut recv) = mpsc::unbounded_channel();
+        let body = stream::poll_fn(|cx| recv.poll_recv(cx));
+        let mut events = samples(body, 1, true);
+        assert!(matches!(
+            events.next().await,
+            Some(Event::Slow {
+                consecutive: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            events.next().await,
+            Some(Event::Slow {
+                consecutive: true,
+                ..
+            })
+        ));
+        send.send(Ok::<_, ()>(Bytes::from_static(b"0123456789abcde")))
+            .unwrap();
+        assert!(matches!(events.next().await, Some(Event::Data(Ok(_)))));
+        assert!(matches!(
+            events.next().await,
+            Some(Event::Slow {
+                consecutive: false,
+                ..
+            })
+        ));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn slow_read_reports_once_and_keeps_the_original_stream() {

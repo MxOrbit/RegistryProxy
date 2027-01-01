@@ -216,7 +216,7 @@ class Chart(unittest.TestCase):
         self.assertEqual(json.loads(env["ROUTES"]["value"]), {"private": "registry.example.org"})
         self.assertEqual(json.loads(env["BRIDGE_CONFIG"]["value"]), BRIDGE)
         for rate in (0, 262144):
-            group = {**BRIDGE["groups"][0], "minBlobBytesPerSecond": rate}
+            group = {**BRIDGE["groups"][0], "minBlobBytesPerSecond": rate, "blobFailover": bool(rate)}
             bridge = {"groups": [group]}
             settings = self.check(f"blob-rate-{rate}", {"bridge": bridge})[4]
             self.assertEqual(json.loads(settings["BRIDGE_CONFIG"]["value"]), bridge)

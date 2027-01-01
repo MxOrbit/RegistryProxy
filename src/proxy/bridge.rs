@@ -1,4 +1,5 @@
 mod health;
+mod resume;
 mod transfer;
 
 use std::{
@@ -46,6 +47,8 @@ pub(crate) struct Bridge {
 struct Candidate<'a> {
     group: usize,
     peer: &'a BridgeEndpoint,
+    alternate: Option<&'a BridgeEndpoint>,
+    backup: bool,
     route: Route,
     eligibility: Eligibility,
     blob: BlobRead,
@@ -89,10 +92,18 @@ impl Bridge {
             .bridge_groups(&proxy.upstream)
             .enumerate()
         {
-            for peer in &settings.endpoints {
+            for (index, peer) in settings.endpoints.iter().enumerate() {
+                let alternate = match (settings.blob_failover, index, settings.endpoints.as_slice())
+                {
+                    (true, 0, [_, second, ..]) => Some(second),
+                    (true, 1, [first, ..]) => Some(first),
+                    _ => None,
+                };
                 candidates.push(Candidate {
                     group,
                     peer,
+                    alternate,
+                    backup: index == 1,
                     route: Route {
                         endpoint: peer.address.clone(),
                         registry: proxy.upstream.clone(),
@@ -256,7 +267,17 @@ impl Bridge {
                     if status.is_success() || status == StatusCode::NOT_MODIFIED {
                         self.health.lock().unwrap().success(route, version);
                     }
-                    return Ok(self.selected(response, route, blob.then_some(candidate.blob)));
+                    let plan = if blob && candidate.alternate.is_some() {
+                        resume::Plan::new(self, proxy, candidate, path, &parameters, &response)
+                    } else {
+                        None
+                    };
+                    return Ok(self.selected(
+                        response,
+                        route,
+                        blob.then_some(candidate.blob),
+                        plan,
+                    ));
                 }
                 Action::Endpoint => {
                     reason = "peer unavailable or invalid response";
@@ -300,7 +321,7 @@ impl Bridge {
             return Err(UpstreamError::Bridge(StatusCode::GATEWAY_TIMEOUT, None));
         }
         if let Some((response, route)) = last {
-            return Ok(self.selected(response, &route, None));
+            return Ok(self.selected(response, &route, None, None));
         }
         let status = if unsupported_only && !tried.is_empty() {
             StatusCode::FORBIDDEN
@@ -323,15 +344,29 @@ impl Bridge {
         path: &str,
         query: &str,
     ) -> Result<reqwest::Response, UpstreamError> {
+        self.request(proxy, peer, path, query)?
+            .send()
+            .await
+            .map_err(|err| UpstreamError::Transport(super::transport_reason(&err)))
+    }
+
+    fn request(
+        &self,
+        proxy: &Proxy<'_>,
+        peer: &BridgeEndpoint,
+        path: &str,
+        query: &str,
+    ) -> Result<reqwest::RequestBuilder, UpstreamError> {
         let url = upstream_url(&format!("https://{}", peer.address), path, Some(query))?;
         let mut headers = proxy.content_headers();
         headers.insert(HOP, HeaderValue::from_static("1"));
         if let Some(auth) = &peer.authorization {
             headers.insert(AUTHORIZATION, auth.clone());
         }
-        proxy
-            .send(&self.client, proxy.method.clone(), url, headers)
-            .await
+        Ok(self
+            .client
+            .request(proxy.method.clone(), url)
+            .headers(headers))
     }
 
     fn selected(
@@ -339,6 +374,7 @@ impl Bridge {
         response: reqwest::Response,
         route: &Route,
         blob: Option<BlobRead>,
+        plan: Option<resume::Plan>,
     ) -> Content {
         let status = response.status();
         let mut headers = filtered_headers(response.headers());
@@ -348,26 +384,10 @@ impl Bridge {
         let builder = axum::http::Response::builder()
             .status(status)
             .url(response.url().clone());
-        let health = self.health.clone();
-        let transport = route.clone();
-        // Observe the transport itself, including reads by admitted cache fills.
-        // Dropping a downstream body never runs this error handler.
-        let stream = response.bytes_stream().inspect(move |item| {
-            if let Err(error) = item {
-                warn!(
-                    endpoint = transport.endpoint,
-                    registry = transport.registry,
-                    reason = if error.is_timeout() {
-                        "read timeout"
-                    } else {
-                        "incomplete body"
-                    },
-                    "bridge body interrupted"
-                );
-                health.lock().unwrap().cool(&transport, false);
-            }
-        });
-        let body = if let Some(blob) = blob
+        let stream = transport_stream(response, route.clone(), self.health.clone());
+        let body = if let Some(plan) = plan {
+            reqwest::Body::wrap_stream(plan.stream(stream))
+        } else if let Some(blob) = blob
             && matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT)
         {
             let route = route.clone();
@@ -377,17 +397,7 @@ impl Bridge {
             };
             let health = self.health.clone();
             reqwest::Body::wrap_stream(transfer::observe(stream, rate, move |bytes| {
-                if let Some(choice) = blob.choice {
-                    health.lock().unwrap().slow_blob(&route.registry, choice);
-                }
-                info!(
-                    endpoint = route.endpoint,
-                    registry = route.registry,
-                    bytes,
-                    read_wait_s = transfer::WINDOW.as_secs(),
-                    min_bytes_per_second = rate,
-                    "bridge blob slow"
-                );
+                report_slow(&health, &route, blob, bytes, rate);
             }))
         } else {
             reqwest::Body::wrap_stream(stream)
@@ -395,6 +405,44 @@ impl Bridge {
         let upstream = builder.body(body).unwrap();
         (status, headers, upstream.into())
     }
+}
+
+fn transport_stream(
+    response: reqwest::Response,
+    transport: Route,
+    health: Arc<Mutex<Health>>,
+) -> impl futures_util::Stream<Item = reqwest::Result<axum::body::Bytes>> {
+    // Observe the transport itself, including reads by admitted cache fills.
+    // Dropping a downstream body never runs this error handler.
+    response.bytes_stream().inspect(move |item| {
+        if let Err(error) = item {
+            warn!(
+                endpoint = transport.endpoint,
+                registry = transport.registry,
+                reason = if error.is_timeout() {
+                    "read timeout"
+                } else {
+                    "incomplete body"
+                },
+                "bridge body interrupted"
+            );
+            health.lock().unwrap().cool(&transport, false);
+        }
+    })
+}
+
+fn report_slow(health: &Mutex<Health>, route: &Route, blob: BlobRead, bytes: u64, rate: u32) {
+    if let Some(choice) = blob.choice {
+        health.lock().unwrap().slow_blob(&route.registry, choice);
+    }
+    info!(
+        endpoint = route.endpoint,
+        registry = route.registry,
+        bytes,
+        read_wait_s = transfer::WINDOW.as_secs(),
+        min_bytes_per_second = rate,
+        "bridge blob slow"
+    );
 }
 
 #[derive(Debug, PartialEq, Eq)]

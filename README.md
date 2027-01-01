@@ -263,27 +263,35 @@ With both A and B available and the threshold set to `262144`, the following rul
 1. **A is slow.** If the proxy spends 15 seconds waiting for upstream reads and receives less than 3.75 MiB, this replica prefers B for one `cooldown` period. A then takes priority again.
 2. **B is also slow.** The replica immediately restores A as the first choice and suspends adjustments for one `cooldown` period. This avoids repeated switches when local bandwidth is saturated.
 
-Only the first two endpoints can swap places, and both must be available. The change applies to subsequent blob GETs for the same group and registry on this replica. The current download keeps its connection. Tag, manifest, and HEAD requests follow the configured order. Slow reads alone never trigger probes, retries, or a switch to a third endpoint.
+Only the first two endpoints can swap places, and both must be available. The change applies to subsequent blob GETs for the same group and registry on this replica. Tag, manifest, and HEAD requests follow the configured order.
+
+#### Resume an active blob download
+
+Set `blobFailover: true` and a positive `minBlobBytesPerSecond` in the same group to enable Range requests between the first two endpoints. By default, an active download stays on its original endpoint.
+
+For an unconditional full blob GET with a known length and identity encoding, Bridge tries the other eligible endpoint after two consecutive slow windows, or after one window below 10% of the threshold. It skips the probe if the remaining bytes should take three seconds or less. A read error or idle timeout triggers an immediate resume attempt.
+
+Bridge requests the suffix starting at the next undelivered byte. It allows five seconds for headers and three seconds to sample up to roughly 256 KiB. The alternate must return a matching `206` with the expected range, length and digest (if supplied). For a slow stream it must also be faster. If the probe fails, Bridge continues the original stream while it is usable. Slow probes are spaced at least 60 seconds apart, with at most three switches per download. The client and cache writer keep the same response.
 
 <details>
 <summary>How the proxy measures read speed</summary>
 
 Each time the proxy receives 15 seconds' worth of data at the threshold rate, it starts a new sample. Only time spent waiting for upstream reads counts. Pauses caused by slow clients or cache writes are excluded.
 
-Each response produces at most one `bridge blob slow` entry with the endpoint, registry, bytes sampled, read wait time, and rate threshold.
+Each upstream response produces at most one `bridge blob slow` entry with the endpoint, registry, bytes sampled, read wait time, and rate threshold.
 
 </details>
 
 #### Timeouts and retries
 
-Each request tries a given address at most once, even if another group specifies different credentials for it.
+During initial endpoint selection, Bridge tries a given address at most once, even if another group specifies different credentials for it.
 
 | Stage | Limit | On timeout |
 |---|---|---|
 | Connect | 5 seconds | Try the next eligible endpoint |
 | Wait for response headers | 15 seconds per attempt, including connection time | Try the next eligible endpoint within the remaining budget |
 | Shared `retryBudget` across all groups | 30 seconds by default | Return 504 |
-| Read the body after sending headers | 60 seconds of inactivity | End the stream. The client must retry the pull. |
+| Read the body after sending headers | 60 seconds of inactivity | Attempt resume when enabled and eligible. Otherwise the client must retry. |
 
 Set `retryBudget` and `cooldown` to a positive integer followed by `s`, `m`, `h`, or `d`. The maximum is 4,294,967,295 seconds after conversion.
 
@@ -315,6 +323,7 @@ Set `RUST_LOG=info,registry_proxy=debug`. Start with `bridge attempt` to find th
 | Response or transport failure | `bridge result`, `bridge transport failed` |
 | Skipped group or rate limit | `bridge skip group`, `bridge rate limited` |
 | Cooldown, retry during cooldown, or recovery | `bridge cooldown`, `bridge fail open`, `bridge recovered` |
+| Active download moved to another endpoint | `bridge blob failover` |
 | Slow blob read or priority change | `bridge blob slow`, `bridge blob preference` |
 
 </details>

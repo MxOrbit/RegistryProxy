@@ -84,8 +84,9 @@
     "bridgeGroup": {
       "type": "object",
       "required": ["endpoints"],
-      "not": { "not": { "propertyNames": { "enum": ["registries", "endpoints", "minBlobBytesPerSecond"] } } },
+      "not": { "not": { "propertyNames": { "enum": ["registries", "endpoints", "minBlobBytesPerSecond", "blobFailover"] } } },
       "properties": {
+        "blobFailover": { "type": "boolean" },
         "minBlobBytesPerSecond": {
           "description": "Opt in to temporarily preferring the second endpoint for slow blob reads. Zero preserves configured order.",
           "type": "integer",

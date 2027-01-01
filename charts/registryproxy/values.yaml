@@ -204,6 +204,7 @@ upstreamAuthSecretKeyRef: null  # {name: upstream-auth, key: registries.json}
 #     - endpoints:
 #         - address: primary.example.com
 #         - address: backup.example.com
+#       blobFailover: false  # Resume full blob GETs on the other peer when the rate threshold is positive.
 #       minBlobBytesPerSecond: 0  # Set a positive rate to allow temporary preference for the backup.
 #     - registries: [docker.io, ghcr.io]
 #       endpoints:

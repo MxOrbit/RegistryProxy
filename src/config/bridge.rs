@@ -41,6 +41,7 @@ pub(crate) struct BridgeGroup {
     registries: Registries,
     pub(crate) endpoints: Vec<BridgeEndpoint>,
     pub(crate) min_blob_bytes_per_second: u32,
+    pub(crate) blob_failover: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -85,6 +86,8 @@ struct RawGroup {
     registries: Option<Vec<String>>,
     #[serde(default)]
     min_blob_bytes_per_second: u32,
+    #[serde(default)]
+    blob_failover: bool,
 }
 
 #[derive(Deserialize)]
@@ -220,6 +223,7 @@ impl BridgeGroup {
             registries,
             endpoints,
             min_blob_bytes_per_second: group.min_blob_bytes_per_second,
+            blob_failover: group.blob_failover,
         })
     }
 
@@ -287,6 +291,7 @@ fn parse_config(name: &str, raw: &str) -> Result<RawConfig, String> {
                             | "endpoints"
                             | "registries"
                             | "minBlobBytesPerSecond"
+                            | "blobFailover"
                             | "authRef"
                             | "address"
                             | "retryBudget"
